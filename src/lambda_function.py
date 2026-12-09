@@ -4,7 +4,7 @@ import time
 import math
 import boto3
 import pandas as pd
-from utils import calculate_period_ms, upsert_to_s3, make_session
+from utils import calculate_period_ms, upsert_to_s3, make_session, get_json 
 from endpoints import ENDPOINTS
 
 # Read from Lambda environment variables
@@ -42,14 +42,6 @@ def clean_df(df, time_field, schema):
             raise ValueError(f"column {col} has null values but is not nullable")
     df = df[list(schema)]
     return df
-
-def get_json(session, url, params=None):
-    response = session.get(url, params=params, timeout=10)
-
-    if response.status_code != 200:
-        raise Exception(f"HTTP {response.status_code} - {response.text[:200]}")
-    
-    return response.json()
 
 def quality_check(endpoint, symbol, df, time_field, period_ms, prev_watermark):
     issues = []

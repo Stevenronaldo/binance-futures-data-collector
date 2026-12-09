@@ -16,6 +16,11 @@ data "archive_file" "lambda" {
     content  = file("${path.module}/../src/endpoints.py")
     filename = "endpoints.py"
   }
+
+  source {
+    content  = file("${path.module}/../src/dispatcher.py")
+    filename = "dispatcher.py"
+  }
 }
 
 data "aws_caller_identity" "current" {}

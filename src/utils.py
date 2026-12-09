@@ -14,6 +14,16 @@ def make_session(total=3, backoff_factor=1):
     session.mount("https://", requests.adapters.HTTPAdapter(max_retries=retry))
     return session
 
+# [CLAUDE-CHANGE] start: moved here unchanged from lambda_function.py (shared with dispatcher.py)
+def get_json(session, url, params=None):
+    response = session.get(url, params=params, timeout=10)
+
+    if response.status_code != 200:
+        raise Exception(f"HTTP {response.status_code} - {response.text[:200]}")
+
+    return response.json()
+# [CLAUDE-CHANGE] end
+
 def calculate_period_ms(period):
     if period is None:
         return None
