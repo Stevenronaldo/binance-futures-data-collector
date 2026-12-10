@@ -51,7 +51,7 @@ resource "aws_lambda_event_source_mapping" "symbols" {
   depends_on       = [aws_iam_role_policy.collector_sqs_consume]
 
   scaling_config {
-    maximum_concurrency = 2
+    maximum_concurrency = 10
   }
 }
 
