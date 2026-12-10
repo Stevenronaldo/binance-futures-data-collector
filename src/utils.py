@@ -14,15 +14,19 @@ def make_session(total=3, backoff_factor=1):
     session.mount("https://", requests.adapters.HTTPAdapter(max_retries=retry))
     return session
 
-# [CLAUDE-CHANGE] start: moved here unchanged from lambda_function.py (shared with dispatcher.py)
+WEIGHT_HEADER = "X-MBX-USED-WEIGHT-1M"
+
 def get_json(session, url, params=None):
     response = session.get(url, params=params, timeout=10)
 
+    # requests matches header names case-insensitively; "n/a" if Binance did not send it
+    used_weight = response.headers.get(WEIGHT_HEADER, "n/a")
+    print(f"[weight] {url.split('/')[-1]} used_1m={used_weight} status={response.status_code}")
+
     if response.status_code != 200:
-        raise Exception(f"HTTP {response.status_code} - {response.text[:200]}")
+        raise Exception(f"HTTP {response.status_code} used_1m={used_weight} - {response.text[:200]}")
 
     return response.json()
-# [CLAUDE-CHANGE] end
 
 def calculate_period_ms(period):
     if period is None:
