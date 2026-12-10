@@ -1,9 +1,9 @@
 resource "aws_cloudwatch_event_target" "lambda" {
-  arn            = aws_lambda_function.collector.arn
+  arn            = aws_lambda_function.dispatcher.arn
   event_bus_name = "default"
   force_destroy  = false
   rule           = aws_cloudwatch_event_rule.daily.name
-  target_id      = "binance-futures-collector"
+  target_id      = "binance-futures-dispatcher"
 }
 
 resource "aws_cloudwatch_event_rule" "daily" {
