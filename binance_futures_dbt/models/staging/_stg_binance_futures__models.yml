@@ -171,7 +171,7 @@ unit_tests:
   - name: funding_rate_rounds_to_hour
     description: >
       fundingtime snaps to the hour: anything from 12 minutes before the hour up to
-      48 minutes after it lands on that hour (must match round_ms in src/lambda_function.py).
+      48 minutes after it lands on that hour (must match round_ms in src/lambda_collector.py).
       One symbol per case, so each input row is checked on its own. H = 28800000 (08:00).
     model: stg_binance_futures__funding_rate
     given:
