@@ -3,10 +3,10 @@
 *.tfstate
 *.tfstate.*
 *.tfvars
-!terraform/terraform.tfvars.example
+!infra/terraform.tfvars.example
 crash.log
 crash.*.log
-terraform/build/
+infra/build/
 
 # Python
 __pycache__/

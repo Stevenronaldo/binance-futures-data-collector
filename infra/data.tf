@@ -3,8 +3,8 @@ data "archive_file" "lambda" {
   output_path = "${path.module}/build/lambda_function.zip"
 
   source {
-    content  = file("${path.module}/../src/lambda_function.py")
-    filename = "lambda_function.py"
+    content  = file("${path.module}/../src/lambda_collector.py")
+    filename = "lambda_collector.py"
   }
 
   source {
@@ -18,8 +18,8 @@ data "archive_file" "lambda" {
   }
 
   source {
-    content  = file("${path.module}/../src/dispatcher.py")
-    filename = "dispatcher.py"
+    content  = file("${path.module}/../src/lambda_dispatcher.py")
+    filename = "lambda_dispatcher.py"
   }
 }
 
