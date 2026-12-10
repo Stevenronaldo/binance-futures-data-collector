@@ -3,12 +3,6 @@ resource "aws_cloudwatch_log_group" "lambda_collector" {
   retention_in_days = 30
 }
 
-moved {
-  from = aws_cloudwatch_log_group.lambda
-  to   = aws_cloudwatch_log_group.lambda_collector
-}
-
-
 resource "aws_cloudwatch_log_group" "lambda_dispatcher" {
   name              = "/aws/lambda/binance-futures-dispatcher"
   retention_in_days = 30
