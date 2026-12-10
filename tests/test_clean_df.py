@@ -1,7 +1,7 @@
 import pandas as pd
 import pytest
 
-from lambda_function import clean_df
+from lambda_collector import clean_df
 
 SCHEMA = {
     "open_time": ("int64", False),

@@ -10,7 +10,6 @@ from endpoints import ENDPOINTS
 # Read from Lambda environment variables
 S3_BUCKET = os.environ["S3_BUCKET"]
 S3_PREFIX = os.environ.get("S3_PREFIX", "binance-futures")
-SYMBOLS = [s.strip() for s in os.environ["SYMBOLS"].split(",") if s.strip()]
 PERIOD = os.environ.get("PERIOD", "1h")
 SNS_TOPIC_ARN = os.environ['SNS_TOPIC_ARN']
 LOOKBACK_WINDOW = calculate_period_ms(os.environ.get("LOOKBACK_WINDOW", "2d")) #2 days as spare time if data is not available on 1st day
@@ -43,7 +42,7 @@ def clean_df(df, time_field, schema):
     df = df[list(schema)]
     return df
 
-def quality_check(endpoint, symbol, df, time_field, period_ms, prev_watermark):
+def quality_check(endpoint, symbol, df, time_field, period_ms, prev_watermark, skip_derivative):
     issues = []
 
     def round_ms(ts, unit_ms):
@@ -76,7 +75,8 @@ def quality_check(endpoint, symbol, df, time_field, period_ms, prev_watermark):
         issues.append(f"[{symbol}-{endpoint}] Quality: gap {pd.to_datetime(ts[i-1], unit ='ms')} -> {pd.to_datetime(ts[i], unit ='ms')}")
 
     now_ms = int(time.time() * 1000)
-    if now_ms - ts.iloc[-1] > max_age:
+    is_delisted = skip_derivative # True for delisted symbols, which have no new data
+    if now_ms - ts.iloc[-1] > max_age and not is_delisted:  
         issues.append(f"[{symbol}-{endpoint}] Quality: stale, latest {pd.to_datetime(ts.iloc[-1], unit ='ms')}")
     return issues
 
@@ -263,7 +263,7 @@ FETCHERS = {
     "fetch_kline_like": fetch_kline_like
 }
 
-def fetch_process(session, url, symbol, fetch_func, time_field, period, schema):
+def fetch_process(session, url, symbol, fetch_func, time_field, period, schema, skip_derivative):
     endpoint = url.split('/')[-1]
     watermark_key = f'{S3_PREFIX}/_watermark/{symbol}-{endpoint}-period={period}.json'
     error_issues = []
@@ -291,7 +291,7 @@ def fetch_process(session, url, symbol, fetch_func, time_field, period, schema):
 
         period_ms = calculate_period_ms(period)
         try:
-            quality_issues  += quality_check(endpoint, symbol, df, time_field, period_ms, prev_ts)
+            quality_issues  += quality_check(endpoint, symbol, df, time_field, period_ms, prev_ts, skip_derivative)
         except Exception as e:
             error_issues.append(f"[{symbol}-{endpoint}] Error: quality check failed: {e}")
 
@@ -330,36 +330,58 @@ def fetch_process(session, url, symbol, fetch_func, time_field, period, schema):
 
 # ─── Lambda entry point ──────────────────────────────────────────────────────
 def lambda_handler(event, context):
-    print(f"Start: symbols={SYMBOLS} period={PERIOD}")
+    record = event["Records"][0]
+    body = json.loads(record["body"])
+    symbol = body["symbol"]
+    skip_derivative = body["skip_derivatives"]
+    print(f"Start: symbol={symbol} period={PERIOD}")
     summary = {}
     stopped_early = False
     all_quality_issues = []
     all_error_issues = []
 
-    for symbol in SYMBOLS:
-        summary[symbol] = {}
-        for ep in ENDPOINTS:
-            name, url, time_field, schema = ep["name"], ep["url"], ep["time_field"], ep["schema"]
-            fetch_func = FETCHERS[ep["fetcher"]]
-            period = PERIOD if ep["use_period"] else None
-            if context.get_remaining_time_in_millis() < 30_000:
-                print("Time budget exhausted — stopping cleanly")
-                stopped_early = True
-                all_error_issues.append(f"[{symbol}-{name}] Error: stopped early, remaining {context.get_remaining_time_in_millis()} ms")
-                break
-            summary[symbol][name], quality_issues, error_issues = fetch_process(session, url, symbol, fetch_func, time_field, period, schema)
-            all_quality_issues.extend(quality_issues)
-            all_error_issues.extend(error_issues)
-        if stopped_early:
-            break
+    summary[symbol] = {}
+    for ep in ENDPOINTS:
+        name, url, time_field, schema = ep["name"], ep["url"], ep["time_field"], ep["schema"]
+        fetch_func = FETCHERS[ep["fetcher"]]
+        
+        if skip_derivative and ep["fetcher"] == "derivative":
+            print(f"Skipping derivative endpoint {name} for symbol {symbol} due to symbol delisted")
+            summary[symbol][name] = {"status": "skipped"}
+            continue
 
-    if all_quality_issues or all_error_issues:
-        sns.publish(TopicArn=SNS_TOPIC_ARN,
-                    Subject=f"Binance collector: {len(all_error_issues)} error & {len(all_quality_issues)} quality issues",
-                    Message="\n".join(all_error_issues + all_quality_issues)
-                    )
+        period = PERIOD if ep["use_period"] else None
+        if context.get_remaining_time_in_millis() < 30_000:
+            print("Time budget exhausted — stopping cleanly")
+            stopped_early = True
+            all_error_issues.append(f"[{symbol}-{name}] Error: stopped early, remaining {context.get_remaining_time_in_millis()} ms")
+            break
+        summary[symbol][name], quality_issues, error_issues = fetch_process(session, url, symbol, fetch_func, time_field, period, schema, skip_derivative)
+        all_quality_issues.extend(quality_issues)
+        all_error_issues.extend(error_issues)
 
     print(f"Done: {summary}")
+
+    # Errors (incl. stopped_early) -> raise so SQS keeps the message and retries it;
+    # after maxReceiveCount attempts SQS moves it to the DLQ. The error lines go into the
+    # exception message, which is the only place they are kept (CloudWatch Logs).
+    # Raise BEFORE publishing quality issues, so a failed attempt does not email them
+    # and each retry does not send a duplicate email.
+    if all_error_issues:
+        attempt = record.get("attributes", {}).get("ApproximateReceiveCount", "?")
+        raise RuntimeError(
+            f"[{symbol}] attempt {attempt}: {len(all_error_issues)} error issues:\n"
+            + "\n".join(all_error_issues)
+            + ("\nQuality issues (not emailed on a failed attempt):\n" + "\n".join(all_quality_issues)
+               if all_quality_issues else "")
+        )
+
+    if all_quality_issues:
+        sns.publish(TopicArn=SNS_TOPIC_ARN,
+                    Subject=f"Binance collector: {symbol} {len(all_quality_issues)} quality issues",
+                    Message="\n".join(all_quality_issues)
+                    )
+
     return {
         "statusCode": 200,
         "body": json.dumps({"summary": summary, "stopped_early": stopped_early})

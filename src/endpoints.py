@@ -1,9 +1,9 @@
 # Binance endpoints collected by the Lambda, and the columns each one stores. 
-# Pure data (no imports) so both lambda_function.py and scripts/ can use it.
+# Pure data (no imports) so both lambda_collector.py and scripts/ can use it.
 #
 # schema: {column: (pandas dtype, nullable)}
 # Read from the Parquet files in S3 (BTCUSDT, all years); keep in sync with
-# the Glue tables in terraform/athena.tf.
+# the Glue tables in infra/athena.tf.
 #
 # nullable describes what the Binance API may send. Rows backfilled from the
 # data.binance.vision archive (scripts/backfill_derivatives.py) only carry
@@ -58,7 +58,7 @@ LONG_SHORT_RATIO_SCHEMA = {
     "timestamp":      ("int64",   False),
 }
 
-# fetcher: key into FETCHERS in lambda_function.py
+# fetcher: key into FETCHERS in lambda_collector.py
 # use_period: False for fundingRate (fixed settlement times, ignores PERIOD)
 ENDPOINTS = [
     {
