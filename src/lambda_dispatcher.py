@@ -45,20 +45,20 @@ def parse_statuses(event):
 def fetch_symbols(session, statuses, url=EXCHANGE_INFO_URL):
     """
     fetch symbol list from binance API [/fapi/v1/exchangeInfo]
-    Return [{"symbol", "status"}] for USDT perpetuals whose status is in statuses, sorted by symbol
+    Return [{"symbol", "status"}] for COIN USDT perpetuals whose status is in statuses, sorted by symbol
     """
     data = get_json(session, url)
 
     symbols = [
         {"symbol": s["symbol"], "status": s["status"]}
         for s in data["symbols"]
-        if s.get("quoteAsset") == "USDT" and s.get("contractType") == "PERPETUAL"
+        if s.get("quoteAsset") == "USDT" and s.get("contractType") == "PERPETUAL" and s.get("underlyingType") == "COIN"
         and s.get("status") in statuses
     ]
 
     # An empty list would make the dispatcher send nothing and look successful
     if not symbols:
-        raise ValueError(f"exchangeInfo returned no USDT perpetual symbols with status {sorted(statuses)}")
+        raise ValueError(f"exchangeInfo returned no COIN USDT perpetual symbols with status {sorted(statuses)}")
 
     return sorted(symbols, key=lambda s: s["symbol"])
 
