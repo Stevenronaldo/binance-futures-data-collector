@@ -177,7 +177,7 @@ Seven external tables (one per endpoint) sit over the S3 data, each using **part
 
 Partition pruning has been verified: for BTCUSDT klines, `WHERE year = 2025` scans 14% of the data, exactly that year's share of the rows.
 
-The tables are defined only in [`terraform/athena.tf`](terraform/athena.tf). To see the SQL of a deployed table, run in Athena:
+The tables are defined only in [`infra/athena.tf`](infra/athena.tf). To see the SQL of a deployed table, run in Athena:
 
 ```sql
 SHOW CREATE TABLE binance_futures.funding_rate;
@@ -244,7 +244,7 @@ Two kinds of tests, defined in [`models/staging/_stg_binance_futures__models.yml
 **Unit tests** (2) check the SQL logic on fake rows with known answers, so they read no data:
 
 - `features_matrix_joins_fill_and_ratios`: the LEFT JOIN keeps an hour with missing open interest, funding is forward-filled without look-ahead, zero volume gives a null taker ratio, and a symbol with no settlements has a null funding rate.
-- `funding_rate_rounds_to_hour`: the funding-time rounding, including both edges of the rule (12 minutes before and 48 minutes after the hour). It must match `round_ms` in `src/lambda_function.py`.
+- `funding_rate_rounds_to_hour`: the funding-time rounding, including both edges of the rule (12 minutes before and 48 minutes after the hour). It must match `round_ms` in `src/lambda_collector.py`.
 
 The data tests only check that rows are well-formed; a logic bug such as a forward-fill ordered the wrong way produces plausible values and passes them. Both unit tests were confirmed to fail on that kind of bug.
 
@@ -304,7 +304,7 @@ Three independent signals cover the three ways the pipeline can go wrong:
 
 ## Infrastructure (Terraform)
 
-All AWS resources live in `terraform/`, one file per concern. They were originally created by hand and brought under Terraform with `import` blocks, then renamed for consistency.
+All AWS resources live in `infra/`, one file per concern. They were originally created by hand and brought under Terraform with `import` blocks, then renamed for consistency.
 
 | Resource | Name |
 | :---- | :---- |
@@ -315,14 +315,14 @@ All AWS resources live in `terraform/`, one file per concern. They were original
 | CloudWatch alarm | `binance-futures-collector-not-running` |
 | SNS topic | `lambda-error-notification` |
 | Glue database | `binance_futures` (+ 7 external tables) |
-| IAM user (dbt) | `binance-futures-dbt` + inline policy `binance-futures-dbt-access` (`terraform/dbt_iam.tf`) |
+| IAM user (dbt) | `binance-futures-dbt` + inline policy `binance-futures-dbt-access` (`infra/dbt_iam.tf`) |
 
 The `binance_futures_dbt` Glue database is not in Terraform: dbt creates and replaces its views on every run.
 
 **Setup:**
 
 ```bash
-cd terraform
+cd infra
 cp terraform.tfvars.example terraform.tfvars   # fill in bucket name, notification email, symbols
 terraform init
 terraform plan
@@ -331,7 +331,7 @@ terraform apply
 
 `terraform.tfvars` is gitignored so the bucket name and email address stay out of the repo.
 
-The deployment zip is built by Terraform from `src/lambda_function.py`, `src/endpoints.py`, and `src/utils.py` (`terraform/data.tf`). A new file in `src/` must be added there too, or the Lambda fails on import.
+The deployment zip is built by Terraform from `src/lambda_collector.py`, `src/lambda_dispatcher.py`, `src/endpoints.py`, and `src/utils.py` (`infra/data.tf`). A new file in `src/` must be added there too, or the Lambda fails on import.
 
 ---
 
@@ -367,7 +367,7 @@ The Lambda execution role (managed by Terraform) has:
 
 ### dbt user
 
-dbt runs as the IAM user `binance-futures-dbt` instead of an admin identity, with an inline least-privilege policy ([`terraform/dbt_iam.tf`](terraform/dbt_iam.tf)). Raw data is read-only for it; it can only write to its own Glue database and S3 prefixes:
+dbt runs as the IAM user `binance-futures-dbt` instead of an admin identity, with an inline least-privilege policy ([`infra/dbt_iam.tf`](infra/dbt_iam.tf)). Raw data is read-only for it; it can only write to its own Glue database and S3 prefixes:
 
 | Statement | Actions | Resources |
 | :---- | :---- | :---- |
@@ -421,7 +421,7 @@ Because the layers carry the heavy libraries, the function package itself is onl
 | Setting | Value |
 | :---- | :---- |
 | Runtime | Python 3.14 |
-| Handler | `lambda_function.lambda_handler` |
+| Handler | `lambda_collector.lambda_handler` (collector), `lambda_dispatcher.lambda_handler` (dispatcher) |
 | Memory | 512 MB |
 | Timeout | 600 s |
 | Architecture | x86_64 |
@@ -492,7 +492,8 @@ One-off tools run locally (not part of the Lambda). They read the bucket, prefix
 ```
 binance-futures-data-collector/
 ├── src/
-│   ├── lambda_function.py     # Lambda entry point: fetchers, schema enforcement, quality checks, watermarks
+│   ├── lambda_dispatcher.py   # Lambda: daily, lists USDT perpetuals, sends one SQS message per symbol
+│   ├── lambda_collector.py    # Lambda (SQS worker, one symbol): fetchers, schema enforcement, quality checks, watermarks
 │   ├── endpoints.py           # endpoint list + per-endpoint schemas (pure data)
 │   └── utils.py               # shared helpers: period → ms, Parquet upsert to S3
 ├── scripts/
@@ -505,9 +506,9 @@ binance-futures-data-collector/
 │       ├── _sources_binance_futures.yml  # the 7 Glue tables as dbt sources
 │       ├── staging/                      # stg_binance_futures__* views, tests, docs
 │       └── marts/                        # features_matrix (One Big Table), tests, docs
-├── terraform/
+├── infra/
 │   ├── version.tf · providers.tf · variables.tf · data.tf
-│   ├── lambda.tf · iam.tf · events.tf · logs.tf · sns.tf
+│   ├── lambda.tf · iam.tf · events.tf · logs.tf · sns.tf · sqs.tf
 │   ├── athena.tf                # Glue database + 7 tables
 │   ├── dbt_iam.tf               # least-privilege IAM user for dbt
 │   └── terraform.tfvars.example
