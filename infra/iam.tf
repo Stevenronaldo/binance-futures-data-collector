@@ -59,11 +59,6 @@ resource "aws_iam_role" "collector_exec" {
   tags                  = {}
 }
 
-moved {
-  from = aws_iam_role.lambda_exec
-  to   = aws_iam_role.collector_exec
-}
-
 # ─── Collector: consume the symbols queue (needed by the SQS trigger) ───
 resource "aws_iam_role_policy" "collector_sqs_consume" {
   name = "binance-futures-collector-sqs-consume"
