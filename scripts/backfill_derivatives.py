@@ -7,11 +7,12 @@ import traceback
 import pandas as pd
 import xml.etree.ElementTree as ET
 import sys
+import argparse
 from datetime import timedelta, date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-from utils import upsert_to_s3, calculate_period_ms, make_session
+from utils import upsert_to_s3, calculate_period_ms, make_session, fetch_symbols
 from endpoints import ENDPOINTS as API_ENDPOINTS 
 
 aws_lambda = boto3.client("lambda", region_name="ap-southeast-1")
@@ -24,14 +25,14 @@ BASE_URL = "https://data.binance.vision/data/futures/um/daily/metrics"
 
 def get_variables(lambda_function):
     """
-    Fetch symbols and S3_bucket name from environment variables in lambda function
+    Return S3 bucket, S3 prefix and period from the collector Lambda's environment variables.
+    Symbols come from fetch_symbols (exchangeInfo), not from the Lambda.
     """
     config = aws_lambda.get_function_configuration(FunctionName=lambda_function)
-    symbols = config["Environment"]["Variables"]["SYMBOLS"].split(',')
     s3_bucket = config["Environment"]["Variables"]["S3_BUCKET"]
     s3_prefix = config["Environment"]["Variables"]["S3_PREFIX"]
     period = config["Environment"]["Variables"]["PERIOD"]
-    return symbols, s3_bucket, s3_prefix, period
+    return s3_bucket, s3_prefix, period
 
 def get_oldest_archive_date(symbol, session):
     """
@@ -178,9 +179,53 @@ ARCHIVE_COLUMNS = {
 }
 
 SCHEMAS = {ep["name"]: ep["schema"] for ep in API_ENDPOINTS}
+STATUSES = {"TRADING", "SETTLING"}
+
+def select_symbols(symbols_data, wanted):
+    """
+    Keep only the symbols named in wanted (from --symbols). None or empty keeps all.
+    Raise on a name that fetch_symbols did not return (a typo, or outside the universe),
+    so it is not skipped silently.
+    """
+    if not wanted:
+        return symbols_data
+    known = {s["symbol"] for s in symbols_data}
+    unknown = sorted(set(wanted) - known)
+    if unknown:
+        raise ValueError(f"--symbols not in the TRADING/SETTLING universe: {unknown}")
+    return [s for s in symbols_data if s["symbol"] in wanted]
+
+
+def get_cutoffs(symbol, status, oldest_ts, delivery_ms):
+    """
+    Return {endpoint: cutoff_ms}: archive rows with timestamp < cutoff_ms are written.
+    Return None to skip the symbol.
+
+    oldest_ts: {endpoint: oldest timestamp in S3}, only for endpoints that have S3 files.
+
+    TRADING:  cutoff = oldest S3 timestamp, so the archive only fills history before the
+              collector's data. No S3 files at all -> skip: there is no end date to use
+              (a live perpetual's deliveryDate is a 2100 placeholder). Run the collector first.
+    SETTLING: endpoints with S3 files (collected while the symbol was live) use them as above.
+              The others use deliveryDate (the delisting time) and get new files.
+    """
+    if status == "TRADING":
+        if not oldest_ts:
+            print(f"{symbol}: TRADING with no S3 files, run the collector first, skipping")
+            return None
+        return dict(oldest_ts)
+    if status == "SETTLING":
+        return {endpoint: oldest_ts.get(endpoint, delivery_ms) for endpoint in ARCHIVE_COLUMNS}
+    raise ValueError(f"{symbol}: unknown status {status!r}")
+
 
 if __name__ == "__main__":
-    symbols, s3_bucket, s3_prefix, period = get_variables(lambda_function)
+    parser = argparse.ArgumentParser(description="Backfill derivative history from the Binance archive into S3.")
+    parser.add_argument("--symbols", help="comma-separated symbols to run, e.g. BTCUSDT,FTMUSDT (default: all)")
+    args = parser.parse_args()
+    wanted = [x.strip().upper() for x in args.symbols.split(",") if x.strip()] if args.symbols else None
+
+    s3_bucket, s3_prefix, period = get_variables(lambda_function)
     try:
         interval_ms = calculate_period_ms(period)
     except Exception as e:
@@ -188,7 +233,12 @@ if __name__ == "__main__":
 
     with make_session() as session:
         failed = []  
-        for symbol in symbols:
+        symbols_data = select_symbols(fetch_symbols(session, STATUSES), wanted)
+        print(f"{len(symbols_data)} symbols: {[s['symbol'] for s in symbols_data]}")
+        for s in symbols_data:
+            symbol = s["symbol"]
+            status = s["status"]
+            delivery_ms = s["deliveryDate"]
             try:
                 start_date = get_oldest_archive_date(symbol, session)
                 if start_date is None:
@@ -202,10 +252,11 @@ if __name__ == "__main__":
                         continue
                     oldest_ts[endpoint] = read_parquet_from_s3(s3_bucket, key)["timestamp"].min()
 
-                if not oldest_ts:
-                    print(f"{symbol}: no S3 files for any endpoint, skipping")
+                cutoffs = get_cutoffs(symbol, status, oldest_ts, delivery_ms)
+                if cutoffs is None:
                     continue
-                end_date = pd.to_datetime(max(oldest_ts.values()), unit="ms", utc=True).date()
+                # Set on every symbol, so a value from the previous symbol can never leak in
+                end_date = pd.to_datetime(max(cutoffs.values()), unit="ms", utc=True).date()
 
                 if start_date > end_date:
                     print(f"{symbol}: S3 already covers the archive range, nothing to backfill")
@@ -242,15 +293,10 @@ if __name__ == "__main__":
 
                 archive_df = day_df[day_df["timestamp"] % interval_ms == 0]
 
-                for endpoint, mapping in ARCHIVE_COLUMNS.items():
+                for endpoint, cutoff in cutoffs.items():
+                    mapping = ARCHIVE_COLUMNS[endpoint]
                     endpoint_df = archive_df[["symbol", "timestamp", *mapping]].rename(columns=mapping)
-                    key = get_oldest_S3_file(endpoint, symbol, s3_bucket, s3_prefix)
-                    if key is None:
-                        print(f"{symbol}: no S3 files for {endpoint}, skipping")
-                        continue
-
-                    existing = read_parquet_from_s3(s3_bucket, key)
-                    endpoint_df = endpoint_df[endpoint_df["timestamp"] < oldest_ts[endpoint]]
+                    endpoint_df = endpoint_df[endpoint_df["timestamp"] < cutoff]
 
                     endpoint_schema = SCHEMAS[endpoint]
                     endpoint_df = endpoint_df.reindex(columns=endpoint_schema.keys())
@@ -262,12 +308,19 @@ if __name__ == "__main__":
                         print(f"{symbol}:{endpoint}: nothing before cutoff, skipping")
                         continue
 
-                    shared = list(endpoint_df.columns)
-                    assert all(c in existing.columns for c in shared), shared
-                    assert (endpoint_df[shared].dtypes == existing[shared].dtypes).all(), (
-                            endpoint_df[shared].dtypes, existing[shared].dtypes
-                            )
-                    
+                    # Existing collector file: check the archive rows match its columns and types.
+                    # No file (delisted symbol): the schema cast above sets the types.
+                    key = get_oldest_S3_file(endpoint, symbol, s3_bucket, s3_prefix)
+                    if key is not None:
+                        existing = read_parquet_from_s3(s3_bucket, key)
+                        shared = list(endpoint_df.columns)
+                        assert all(c in existing.columns for c in shared), shared
+                        assert (endpoint_df[shared].dtypes == existing[shared].dtypes).all(), (
+                                endpoint_df[shared].dtypes, existing[shared].dtypes
+                                )
+                    else:
+                        print(f"{symbol}:{endpoint}: no S3 files, writing new files up to {pd.to_datetime(cutoff, unit='ms', utc=True)}")
+
                     endpoint_df = endpoint_df.copy()
                     endpoint_df["_year"] = pd.to_datetime(endpoint_df["timestamp"], unit="ms", utc=True).dt.year
                     for year, group in sorted(endpoint_df.groupby("_year"), reverse=True):
