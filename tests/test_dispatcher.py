@@ -6,35 +6,25 @@ import lambda_dispatcher as d
 
 
 # ─── helpers ────────────────────────────────────────────────────────────────
-def sym(name, status="TRADING", utype="COIN", quote="USDT", ctype="PERPETUAL"):
-    """One fake exchangeInfo symbol. utype=None leaves the underlyingType key out."""
-    s = {"symbol": name, "status": status, "quoteAsset": quote, "contractType": ctype}
-    if utype is not None:
-        s["underlyingType"] = utype
-    return s
-
-
-FAKE_EXCHANGE_INFO = {"symbols": [
-    sym("ETHUSDT"),                                           # keep (out of order on purpose)
-    sym("BTCUSDT"),                                           # keep
-    sym("PREDICTUSDT", utype="PREMARKET"),                    # drop: pre-market, no index price
-    sym("OLDUSDT", status="SETTLING"),                        # keep only when SETTLING asked
-    sym("OLDPREUSDT", status="SETTLING", utype="PREMARKET"),  # drop: pre-market
-    sym("NOTYPEUSDT", utype=None),                            # drop: no underlyingType key
-    sym("ETHBUSD", quote="BUSD"),                             # drop: not USDT
-    sym("BTCUSDT_261225", ctype="CURRENT_QUARTER"),           # drop: not perpetual
-    sym("NEWUSDT", status="PENDING_TRADING"),                 # drop: status never asked for
-]}
+# fetch_symbols itself is tested in test_utils.py. Here it is replaced by a fake,
+# so these tests only check how the dispatcher uses its result.
+FAKE_SYMBOLS = [
+    {"symbol": "BTCUSDT", "status": "TRADING", "deliveryDate": 4133404800000},
+    {"symbol": "ETHUSDT", "status": "TRADING", "deliveryDate": 4133404800000},
+]
 
 
 @pytest.fixture
-def fake_exchange_info(monkeypatch):
-    """Make get_json return FAKE_EXCHANGE_INFO instead of calling Binance."""
-    monkeypatch.setattr(d, "get_json", lambda session, url, **kwargs: FAKE_EXCHANGE_INFO)
+def fake_fetch_symbols(monkeypatch):
+    """Replace fetch_symbols with a fake. Returns the list of statuses it was called with."""
+    calls = []
 
+    def fake(session, statuses):
+        calls.append(statuses)
+        return FAKE_SYMBOLS
 
-def symbols_for(statuses):
-    return [s["symbol"] for s in d.fetch_symbols(None, set(statuses))]
+    monkeypatch.setattr(d, "fetch_symbols", fake)
+    return calls
 
 
 class FakeSQS:
@@ -64,41 +54,6 @@ def test_settling_backfill_event():
 def test_bad_statuses_raise(bad):
     with pytest.raises(ValueError):
         d.parse_statuses({"statuses": bad})
-
-
-# ─── fetch_symbols ──────────────────────────────────────────────────────────
-def test_trading_returns_only_coin_usdt_perps_sorted(fake_exchange_info):
-    assert symbols_for(["TRADING"]) == ["BTCUSDT", "ETHUSDT"]
-
-
-def test_settling_returns_only_delisted_coin_perps(fake_exchange_info):
-    assert symbols_for(["SETTLING"]) == ["OLDUSDT"]
-
-
-def test_both_statuses(fake_exchange_info):
-    assert symbols_for(["TRADING", "SETTLING"]) == ["BTCUSDT", "ETHUSDT", "OLDUSDT"]
-
-
-def test_premarket_is_excluded(fake_exchange_info):
-    got = symbols_for(["TRADING", "SETTLING"])
-    assert "PREDICTUSDT" not in got
-    assert "OLDPREUSDT" not in got
-
-
-def test_missing_underlying_type_is_excluded(fake_exchange_info):
-    # Pins current behaviour: a symbol without underlyingType is dropped silently.
-    assert "NOTYPEUSDT" not in symbols_for(["TRADING"])
-
-
-def test_returns_symbol_and_status_only(fake_exchange_info):
-    assert d.fetch_symbols(None, {"SETTLING"}) == [{"symbol": "OLDUSDT", "status": "SETTLING"}]
-
-
-def test_no_matching_symbols_raises(monkeypatch):
-    only_premarket = {"symbols": [sym("PREDICTUSDT", utype="PREMARKET")]}
-    monkeypatch.setattr(d, "get_json", lambda session, url, **kwargs: only_premarket)
-    with pytest.raises(ValueError, match="no COIN USDT perpetual"):
-        d.fetch_symbols(None, {"TRADING"})
 
 
 # ─── build_messages ─────────────────────────────────────────────────────────
@@ -149,17 +104,29 @@ def test_rejected_message_raises_with_symbol_but_others_still_sent():
 
 
 # ─── lambda_handler ─────────────────────────────────────────────────────────
-def test_handler_scheduled_run(fake_exchange_info, monkeypatch):
+def test_handler_scheduled_run(fake_fetch_symbols, monkeypatch):
     sqs = FakeSQS()
     monkeypatch.setattr(d, "sqs", sqs)
 
     result = d.lambda_handler({}, None)
 
+    assert fake_fetch_symbols == [{"TRADING"}]
     assert result == {"statuses": ["TRADING"], "sent": 2}
     bodies = [json.loads(e["MessageBody"]) for batch in sqs.calls for e in batch]
     assert [b["symbol"] for b in bodies] == ["BTCUSDT", "ETHUSDT"]
 
 
-def test_handler_none_event_is_treated_as_scheduled(fake_exchange_info, monkeypatch):
+def test_handler_none_event_is_treated_as_scheduled(fake_fetch_symbols, monkeypatch):
     monkeypatch.setattr(d, "sqs", FakeSQS())
     assert d.lambda_handler(None, None)["statuses"] == ["TRADING"]
+
+
+def test_handler_passes_settling_and_leaves_delivery_date_out_of_messages(fake_fetch_symbols, monkeypatch):
+    sqs = FakeSQS()
+    monkeypatch.setattr(d, "sqs", sqs)
+
+    d.lambda_handler({"statuses": ["SETTLING"]}, None)
+
+    assert fake_fetch_symbols == [{"SETTLING"}]
+    bodies = [json.loads(e["MessageBody"]) for batch in sqs.calls for e in batch]
+    assert all(set(b) == {"symbol", "status", "skip_derivatives"} for b in bodies)
