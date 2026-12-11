@@ -56,21 +56,9 @@ def test_bad_statuses_raise(bad):
         d.parse_statuses({"statuses": bad})
 
 
-# ─── build_messages ─────────────────────────────────────────────────────────
-def test_skip_derivatives_only_for_settling():
-    messages = d.build_messages([
-        {"symbol": "BTCUSDT", "status": "TRADING"},
-        {"symbol": "OLDUSDT", "status": "SETTLING"},
-    ])
-    assert messages == [
-        {"symbol": "BTCUSDT", "status": "TRADING", "skip_derivatives": False},
-        {"symbol": "OLDUSDT", "status": "SETTLING", "skip_derivatives": True},
-    ]
-
-
 # ─── send_messages ──────────────────────────────────────────────────────────
 def make_messages(n):
-    return [{"symbol": f"S{i:02d}USDT", "status": "TRADING", "skip_derivatives": False}
+    return [{"symbol": f"S{i:02d}USDT", "status": "TRADING", "deliveryDate": 4133404800000}
             for i in range(n)]
 
 
@@ -121,7 +109,7 @@ def test_handler_none_event_is_treated_as_scheduled(fake_fetch_symbols, monkeypa
     assert d.lambda_handler(None, None)["statuses"] == ["TRADING"]
 
 
-def test_handler_passes_settling_and_leaves_delivery_date_out_of_messages(fake_fetch_symbols, monkeypatch):
+def test_handler_passes_settling_and_sends_fetch_symbols_output_as_messages(fake_fetch_symbols, monkeypatch):
     sqs = FakeSQS()
     monkeypatch.setattr(d, "sqs", sqs)
 
@@ -129,4 +117,4 @@ def test_handler_passes_settling_and_leaves_delivery_date_out_of_messages(fake_f
 
     assert fake_fetch_symbols == [{"SETTLING"}]
     bodies = [json.loads(e["MessageBody"]) for batch in sqs.calls for e in batch]
-    assert all(set(b) == {"symbol", "status", "skip_derivatives"} for b in bodies)
+    assert bodies == FAKE_SYMBOLS  # one message per symbol: {symbol, status, deliveryDate}
