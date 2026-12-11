@@ -6,12 +6,10 @@ import os
 import json
 
 import boto3
-from utils import make_session, get_json
+from utils import fetch_symbols, make_session
 
 # Read from Lambda environment variables
 QUEUE_URL = os.environ["QUEUE_URL"]
-
-EXCHANGE_INFO_URL = "https://fapi.binance.com/fapi/v1/exchangeInfo"
 
 # TRADING = live, SETTLING = delisted (deliveryDate = delisting time).
 # PENDING_TRADING is not allowed: it has no trades, so there is no data to fetch.
@@ -40,27 +38,6 @@ def parse_statuses(event):
         raise ValueError(f"unknown statuses {sorted(unknown)}, allowed {sorted(ALLOWED_STATUSES)}")
 
     return set(statuses)
-
-
-def fetch_symbols(session, statuses, url=EXCHANGE_INFO_URL):
-    """
-    fetch symbol list from binance API [/fapi/v1/exchangeInfo]
-    Return [{"symbol", "status"}] for COIN USDT perpetuals whose status is in statuses, sorted by symbol
-    """
-    data = get_json(session, url)
-
-    symbols = [
-        {"symbol": s["symbol"], "status": s["status"]}
-        for s in data["symbols"]
-        if s.get("quoteAsset") == "USDT" and s.get("contractType") == "PERPETUAL" and s.get("underlyingType") == "COIN"
-        and s.get("status") in statuses
-    ]
-
-    # An empty list would make the dispatcher send nothing and look successful
-    if not symbols:
-        raise ValueError(f"exchangeInfo returned no COIN USDT perpetual symbols with status {sorted(statuses)}")
-
-    return sorted(symbols, key=lambda s: s["symbol"])
 
 
 def build_messages(symbols):

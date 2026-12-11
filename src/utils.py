@@ -15,6 +15,7 @@ def make_session(total=3, backoff_factor=1):
     return session
 
 WEIGHT_HEADER = "X-MBX-USED-WEIGHT-1M"
+EXCHANGE_INFO_URL = "https://fapi.binance.com/fapi/v1/exchangeInfo"
 
 def get_json(session, url, params=None):
     response = session.get(url, params=params, timeout=10)
@@ -27,6 +28,39 @@ def get_json(session, url, params=None):
         raise Exception(f"HTTP {response.status_code} used_1m={used_weight} - {response.text[:200]}")
 
     return response.json()
+
+def fetch_symbols(session, statuses, quote_asset="USDT", contract_type="PERPETUAL", underlying_type="COIN"):
+    """
+    Fetch the symbol list from Binance [/fapi/v1/exchangeInfo].
+    Return [{"symbol", "status", "deliveryDate"}] for symbols that match the filters and whose
+    status is in statuses, sorted by symbol. deliveryDate is in ms; for SETTLING it is the delisting time.
+
+    The defaults are the project's universe. The dispatcher and the backfill script both rely on
+    them, so change them here, not in the callers.
+      quote_asset:     USDT (also USDC)
+      contract_type:   PERPETUAL (also CURRENT_QUARTER, NEXT_QUARTER, ...)
+      underlying_type: COIN (also INDEX, PREMARKET, ...)
+    """
+    data = get_json(session, EXCHANGE_INFO_URL)
+
+    symbols = [
+        {"symbol": s["symbol"], "status": s["status"], "deliveryDate": s["deliveryDate"]}
+        for s in data["symbols"]
+        if s.get("quoteAsset") == quote_asset
+        and s.get("contractType") == contract_type
+        and s.get("underlyingType") == underlying_type
+        and s.get("status") in statuses
+    ]
+
+    # An empty list would make the dispatcher send nothing and look successful
+    if not symbols:
+        raise ValueError(
+            f"exchangeInfo returned no {underlying_type} {quote_asset} {contract_type} symbols "
+            f"with status {sorted(statuses)}"
+        )
+
+    return sorted(symbols, key=lambda s: s["symbol"])
+
 
 def calculate_period_ms(period):
     if period is None:
