@@ -40,18 +40,6 @@ def parse_statuses(event):
     return set(statuses)
 
 
-def build_messages(symbols):
-    """One message per symbol. Derivatives of delisted symbols come from scripts/backfill_derivatives.py."""
-    return [
-        {
-            "symbol": s["symbol"],
-            "status": s["status"],
-            "skip_derivatives": s["status"] == "SETTLING",
-        }
-        for s in symbols
-    ]
-
-
 def send_messages(sqs, queue_url, messages):
     """
     Send messages to SQS in batches of 10.
@@ -79,9 +67,7 @@ def send_messages(sqs, queue_url, messages):
 # ─── Lambda entry point ──────────────────────────────────────────────────────
 def lambda_handler(event, context):
     statuses = parse_statuses(event or {})
-    symbols = fetch_symbols(session, statuses)
-
-    messages = build_messages(symbols)
+    messages = fetch_symbols(session, statuses)
     sent = send_messages(sqs, QUEUE_URL, messages)
 
     # The symbol list goes to CloudWatch Logs, so a gap found later can be traced to this run
