@@ -20,6 +20,9 @@ sns = boto3.client("sns")
 
 session = make_session()
 
+# TRADING = live, SETTLING = delisted. Same set as ALLOWED_STATUSES in lambda_dispatcher.py.
+KNOWN_STATUSES = {"TRADING", "SETTLING"}
+
 def clean_df(df, time_field, schema):
     """Helper: deduplicate and convert dtype according to schema"""
     df = df.drop_duplicates(subset=time_field, keep='last').copy()
@@ -42,7 +45,7 @@ def clean_df(df, time_field, schema):
     df = df[list(schema)]
     return df
 
-def quality_check(endpoint, symbol, df, time_field, period_ms, prev_watermark, skip_derivative):
+def quality_check(endpoint, symbol, df, time_field, period_ms, prev_watermark, status):
     issues = []
 
     def round_ms(ts, unit_ms):
@@ -75,8 +78,7 @@ def quality_check(endpoint, symbol, df, time_field, period_ms, prev_watermark, s
         issues.append(f"[{symbol}-{endpoint}] Quality: gap {pd.to_datetime(ts[i-1], unit ='ms')} -> {pd.to_datetime(ts[i], unit ='ms')}")
 
     now_ms = int(time.time() * 1000)
-    is_delisted = skip_derivative # True for delisted symbols, which have no new data
-    if now_ms - ts.iloc[-1] > max_age and not is_delisted:  
+    if now_ms - ts.iloc[-1] > max_age and status == "TRADING":  
         issues.append(f"[{symbol}-{endpoint}] Quality: stale, latest {pd.to_datetime(ts.iloc[-1], unit ='ms')}")
     return issues
 
@@ -263,7 +265,7 @@ FETCHERS = {
     "fetch_kline_like": fetch_kline_like
 }
 
-def fetch_process(session, url, symbol, fetch_func, time_field, period, schema, skip_derivative):
+def fetch_process(session, url, symbol, fetch_func, time_field, period, schema, status):
     endpoint = url.split('/')[-1]
     watermark_key = f'{S3_PREFIX}/_watermark/{symbol}-{endpoint}-period={period}.json'
     error_issues = []
@@ -291,7 +293,7 @@ def fetch_process(session, url, symbol, fetch_func, time_field, period, schema, 
 
         period_ms = calculate_period_ms(period)
         try:
-            quality_issues  += quality_check(endpoint, symbol, df, time_field, period_ms, prev_ts, skip_derivative)
+            quality_issues  += quality_check(endpoint, symbol, df, time_field, period_ms, prev_ts, status)
         except Exception as e:
             error_issues.append(f"[{symbol}-{endpoint}] Error: quality check failed: {e}")
 
@@ -333,8 +335,15 @@ def lambda_handler(event, context):
     record = event["Records"][0]
     body = json.loads(record["body"])
     symbol = body["symbol"]
-    skip_derivative = body["skip_derivatives"]
-    print(f"Start: symbol={symbol} period={PERIOD}")
+    status = body["status"]
+
+    # Anything other than exactly "TRADING" turns off the stale check and skips the
+    # derivative endpoints, so a typo would silently collect less data. Raise instead:
+    # SQS retries the message, then moves it to the DLQ where it can be inspected.
+    if status not in KNOWN_STATUSES:
+        raise ValueError(f"[{symbol}] unknown status {status!r}, expected one of {sorted(KNOWN_STATUSES)}")
+
+    print(f"Start: symbol={symbol} period={PERIOD} status={status}")
     summary = {}
     stopped_early = False
     all_quality_issues = []
@@ -345,7 +354,7 @@ def lambda_handler(event, context):
         name, url, time_field, schema = ep["name"], ep["url"], ep["time_field"], ep["schema"]
         fetch_func = FETCHERS[ep["fetcher"]]
         
-        if skip_derivative and ep["fetcher"] == "derivative":
+        if status != "TRADING" and ep["fetcher"] == "derivative":
             print(f"Skipping derivative endpoint {name} for symbol {symbol} due to symbol delisted")
             summary[symbol][name] = {"status": "skipped"}
             continue
@@ -356,7 +365,7 @@ def lambda_handler(event, context):
             stopped_early = True
             all_error_issues.append(f"[{symbol}-{name}] Error: stopped early, remaining {context.get_remaining_time_in_millis()} ms")
             break
-        summary[symbol][name], quality_issues, error_issues = fetch_process(session, url, symbol, fetch_func, time_field, period, schema, skip_derivative)
+        summary[symbol][name], quality_issues, error_issues = fetch_process(session, url, symbol, fetch_func, time_field, period, schema, status)
         all_quality_issues.extend(quality_issues)
         all_error_issues.extend(error_issues)
 
