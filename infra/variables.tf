@@ -53,6 +53,18 @@ variable "lookback_window" {
   }
 }
 
+variable "backfill_instance" {
+  description = "Create the temporary EC2 instance for scripts/backfill_derivatives.py (backfill_ec2.tf). Set back to false to delete it."
+  type        = bool
+  default     = false
+}
+
+variable "backfill_instance_type" {
+  description = "Instance type for the backfill instance"
+  type        = string
+  default     = "t3.small"
+}
+
 variable "lambda_layers" {
   description = "Layer ARNs providing requests and pandas/pyarrow"
   type        = list(string)
