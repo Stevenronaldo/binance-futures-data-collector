@@ -20,17 +20,6 @@ variable "sns_email" {
   type        = string
 }
 
-variable "symbols" {
-  description = "Futures symbols to collect"
-  type        = list(string)
-  default = ["BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "HYPEUSDT", "XRPUSDT",
-    "TRXUSDT", "ZECUSDT", "DOGEUSDT", "XMRUSDT", "LINKUSDT", "ADAUSDT",
-    "XLMUSDT", "UNIUSDT", "BCHUSDT", "NEARUSDT", "LTCUSDT", "AVAXUSDT",
-    "SUIUSDT", "TAOUSDT", "AAVEUSDT", "ASTERUSDT", "PUMPUSDT", "ONDOUSDT",
-    "DOTUSDT", "ENAUSDT", "1000PEPEUSDT", "WLDUSDT", "ARBUSDT", "POLUSDT"
-  ]
-}
-
 variable "period" {
   description = "Candle/aggregation period"
   type        = string

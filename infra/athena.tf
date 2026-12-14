@@ -1,3 +1,8 @@
+locals {
+  config  = jsondecode(file("${path.module}/symbols.json"))
+  symbols = local.config.symbols
+}
+
 resource "aws_glue_catalog_database" "binance_futures" {
   name = "binance_futures"
 }
@@ -21,7 +26,7 @@ resource "aws_glue_catalog_table" "funding_rate" {
     EXTERNAL                   = "TRUE"
     "projection.enabled"       = "true"
     "projection.symbol.type"   = "enum"
-    "projection.symbol.values" = join(",", var.symbols)
+    "projection.symbol.values" = join(",", local.symbols)
     "projection.year.type"     = "date"
     "projection.year.format"   = "yyyy"
     "projection.year.range"    = "2019,NOW"
@@ -77,7 +82,7 @@ resource "aws_glue_catalog_table" "global_ls_account_ratio" {
     EXTERNAL                   = "TRUE"
     "projection.enabled"       = "true"
     "projection.symbol.type"   = "enum"
-    "projection.symbol.values" = join(",", var.symbols)
+    "projection.symbol.values" = join(",", local.symbols)
     "projection.year.type"     = "date"
     "projection.year.format"   = "yyyy"
     "projection.year.range"    = "2019,NOW"
@@ -133,7 +138,7 @@ resource "aws_glue_catalog_table" "index_price_klines" {
     EXTERNAL                   = "TRUE"
     "projection.enabled"       = "true"
     "projection.symbol.type"   = "enum"
-    "projection.symbol.values" = join(",", var.symbols)
+    "projection.symbol.values" = join(",", local.symbols)
     "projection.year.type"     = "date"
     "projection.year.format"   = "yyyy"
     "projection.year.range"    = "2019,NOW"
@@ -197,7 +202,7 @@ resource "aws_glue_catalog_table" "klines" {
     EXTERNAL                   = "TRUE"
     "projection.enabled"       = "true"
     "projection.symbol.type"   = "enum"
-    "projection.symbol.values" = join(",", var.symbols)
+    "projection.symbol.values" = join(",", local.symbols)
     "projection.year.type"     = "date"
     "projection.year.format"   = "yyyy"
     "projection.year.range"    = "2019,NOW"
@@ -281,7 +286,7 @@ resource "aws_glue_catalog_table" "open_interest" {
     EXTERNAL                   = "TRUE"
     "projection.enabled"       = "true"
     "projection.symbol.type"   = "enum"
-    "projection.symbol.values" = join(",", var.symbols)
+    "projection.symbol.values" = join(",", local.symbols)
     "projection.year.type"     = "date"
     "projection.year.format"   = "yyyy"
     "projection.year.range"    = "2019,NOW"
@@ -337,7 +342,7 @@ resource "aws_glue_catalog_table" "top_ls_account_ratio" {
     EXTERNAL                   = "TRUE"
     "projection.enabled"       = "true"
     "projection.symbol.type"   = "enum"
-    "projection.symbol.values" = join(",", var.symbols)
+    "projection.symbol.values" = join(",", local.symbols)
     "projection.year.type"     = "date"
     "projection.year.format"   = "yyyy"
     "projection.year.range"    = "2019,NOW"
@@ -393,7 +398,7 @@ resource "aws_glue_catalog_table" "top_ls_position_ratio" {
     EXTERNAL                   = "TRUE"
     "projection.enabled"       = "true"
     "projection.symbol.type"   = "enum"
-    "projection.symbol.values" = join(",", var.symbols)
+    "projection.symbol.values" = join(",", local.symbols)
     "projection.year.type"     = "date"
     "projection.year.format"   = "yyyy"
     "projection.year.range"    = "2019,NOW"
