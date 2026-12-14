@@ -14,3 +14,4 @@ select
   year
 
 from {{ source('binance_futures', 'klines') }}  
+where volume > 0  --Binance keeps returning zero-volume, frozen-price candles after a coin is delisted
