@@ -34,6 +34,15 @@ models:
           starting at ts, so they are only known at ts + 1h. Keep that in mind when deciding
           what was knowable at a given time.
         data_type: double
+      - name: high
+        description: Highest price of the hour. See open for when it is known.
+        data_type: double
+      - name: low
+        description: Lowest price of the hour. See open for when it is known.
+        data_type: double
+      - name: close
+        description: Last price of the hour. See open for when it is known.
+        data_type: double
       - name: volume
         description: Traded volume in the base asset (BTC for BTCUSDT).
         data_type: double
