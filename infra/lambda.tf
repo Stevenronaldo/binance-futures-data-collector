@@ -75,7 +75,6 @@ resource "aws_lambda_function" "collector" {
       LOOKBACK_WINDOW = var.lookback_window
       S3_BUCKET       = var.s3_bucket
       S3_PREFIX       = var.s3_prefix
-      SNS_TOPIC_ARN   = aws_sns_topic.lambda_error_notification.arn
     }
   }
   ephemeral_storage {

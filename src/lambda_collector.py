@@ -11,12 +11,10 @@ from endpoints import ENDPOINTS
 S3_BUCKET = os.environ["S3_BUCKET"]
 S3_PREFIX = os.environ.get("S3_PREFIX", "binance-futures")
 PERIOD = os.environ.get("PERIOD", "1h")
-SNS_TOPIC_ARN = os.environ['SNS_TOPIC_ARN']
 LOOKBACK_WINDOW = calculate_period_ms(os.environ.get("LOOKBACK_WINDOW", "2d")) #2 days as spare time if data is not available on 1st day
 
 # boto3 client created once at module level — reused across warm invocations
 s3 = boto3.client("s3")
-sns = boto3.client("sns")
 
 session = make_session()
 
@@ -374,22 +372,22 @@ def lambda_handler(event, context):
     # Errors (incl. stopped_early) -> raise so SQS keeps the message and retries it;
     # after maxReceiveCount attempts SQS moves it to the DLQ. The error lines go into the
     # exception message, which is the only place they are kept (CloudWatch Logs).
-    # Raise BEFORE publishing quality issues, so a failed attempt does not email them
-    # and each retry does not send a duplicate email.
+    # Quality issues from a failed attempt go into the same message: the retry starts
+    # after the advanced watermarks, so it may not find the same gap again.
     if all_error_issues:
         attempt = record.get("attributes", {}).get("ApproximateReceiveCount", "?")
         raise RuntimeError(
             f"[{symbol}] attempt {attempt}: {len(all_error_issues)} error issues:\n"
             + "\n".join(all_error_issues)
-            + ("\nQuality issues (not emailed on a failed attempt):\n" + "\n".join(all_quality_issues)
+            + ("\nQuality issues:\n" + "\n".join(all_quality_issues)
                if all_quality_issues else "")
         )
 
-    if all_quality_issues:
-        sns.publish(TopicArn=SNS_TOPIC_ARN,
-                    Subject=f"Binance collector: {symbol} {len(all_quality_issues)} quality issues",
-                    Message="\n".join(all_quality_issues)
-                    )
+    # Quality issues are logged, not emailed: most gaps are hours Binance publishes late,
+    # and the next run's LOOKBACK_WINDOW re-fetch fills them. One print per issue, so each
+    # is its own log event; every issue contains "Quality:" (search for that in Logs Insights).
+    for issue in all_quality_issues:
+        print(issue)
 
     return {
         "statusCode": 200,

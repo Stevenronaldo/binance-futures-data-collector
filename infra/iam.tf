@@ -1,9 +1,3 @@
-resource "aws_iam_role_policy_attachment" "sns_destination" {
-  policy_arn = aws_iam_policy.sns_destination.arn
-  role       = aws_iam_role.collector_exec.name
-}
-
-
 resource "aws_iam_role_policy_attachment" "basic_execution" {
   policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
   role       = aws_iam_role.collector_exec.name
