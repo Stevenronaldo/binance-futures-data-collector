@@ -31,7 +31,7 @@ MAX_ATTEMPTS = 3
 HOUR_MS = 3_600_000
 
 # {symbol: last month to load, or None for every month in the archive}
-# NU and ANT: Binance reused both names in 2026, so stop before the second life.
+# ANT, MDT and NU: Binance reused these names in 2026, so stop before the second life.
 # Relisted coins (ICPUSDT, LITUSDT, ...) are left out on purpose: their old rows would land in the
 # same symbol= folder as the new ones, and for a reused name that mixes two different assets.
 DEAD_COINS = {
@@ -40,7 +40,7 @@ DEAD_COINS = {
     "BTSUSDT": None, "BTTUSDT": None, "BZRXUSDT": None, "COCOSUSDT": None,
     "DODOUSDT": None, "EOSUSDT": None, "FRONTUSDT": None, "GALUSDT": None,
     "HNTUSDT": None, "KEEPUSDT": None, "LENDUSDT": None, "LUNAUSDT": None,
-    "MATICUSDT": None, "MBLUSDT": None, "MDTUSDT": None, "NUUSDT": "2022-02",
+    "MATICUSDT": None, "MBLUSDT": None, "MDTUSDT": "2024-05", "NUUSDT": "2022-02",
     "RNDRUSDT": None, "SRMUSDT": None, "SXPUSDT": None, "TOMOUSDT": None,
     "YFIIUSDT": None,
 }

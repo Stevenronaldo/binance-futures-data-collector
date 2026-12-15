@@ -1,4 +1,5 @@
 import io
+import re
 import time
 import boto3
 import hashlib
@@ -38,6 +39,9 @@ def get_oldest_archive_date(symbol, session):
     """
     Return the date of the oldest daily metrics file for a symbol,
     or None if the archive has no files for it.
+
+    Names without a full date are ignored: the archive has a stray "-metrics-1993.zip" for
+    TRBUSDT and MATICUSDT, which made min() fail and the whole symbol look empty.
     """
     prefix = f"data/futures/um/daily/metrics/{symbol}/"
 
@@ -47,14 +51,13 @@ def get_oldest_archive_date(symbol, session):
     root = ET.fromstring(response.content)
     keys = [key.text for key in root.findall("s3:Contents/s3:Key", S3_NS)]
 
-    try:
-        oldest_key = min(keys).split('/')[-1].split('.')[0]
-        oldest_date = oldest_key.split('-metrics-')[-1]
-        oldest_date = date.fromisoformat(oldest_date)
-    except ValueError:
-        return None
+    dates = []
+    for key in keys:
+        match = re.search(r"-metrics-(\d{4}-\d{2}-\d{2})\.zip$", key)
+        if match:
+            dates.append(date.fromisoformat(match.group(1)))
 
-    return oldest_date
+    return min(dates, default=None)
 
 def get_oldest_S3_file(endpoint, symbol, s3_bucket, s3_prefix):
     response = s3.list_objects_v2(
@@ -184,7 +187,7 @@ STATUSES = {"TRADING", "SETTLING"}
 def select_symbols(symbols_data, wanted):
     """
     Keep only the symbols named in wanted (from --symbols). None or empty keeps all.
-    Raise on a name that fetch_symbols did not return (a typo, or outside the universe),
+    Raise on a name that is not in symbols_data (a typo, or outside the universe),
     so it is not skipped silently.
     """
     if not wanted:
@@ -192,8 +195,37 @@ def select_symbols(symbols_data, wanted):
     known = {s["symbol"] for s in symbols_data}
     unknown = sorted(set(wanted) - known)
     if unknown:
-        raise ValueError(f"--symbols not in the TRADING/SETTLING universe: {unknown}")
+        raise ValueError(f"--symbols not among this run's coins (dead coins need --dead): {unknown}")
     return [s for s in symbols_data if s["symbol"] in wanted]
+
+
+def get_last_traded_ms(symbol, s3_bucket, s3_prefix):
+    """
+    Return the open_time (ms) of the last kline in S3 with volume > 0.
+    Binance keeps writing zero-volume candles after a delisting, so the last row is not the end.
+    """
+    response = s3.list_objects_v2(Bucket=s3_bucket, Prefix=f"{s3_prefix}/endpoint=klines/symbol={symbol}/")
+    keys = [obj["Key"] for obj in response.get("Contents", []) if obj["Key"].endswith("/data.parquet")]
+    for key in sorted(keys, reverse=True):      # newest year first
+        df = read_parquet_from_s3(s3_bucket, key)
+        traded = df.loc[df["volume"] > 0, "open_time"]
+        if not traded.empty:
+            return int(traded.max())
+    raise ValueError(f"{symbol}: no traded klines in S3, run backfill_dead_coins.py first")
+
+
+def dead_symbols(wanted, s3_bucket, s3_prefix, interval_ms):
+    """
+    Return the coins of backfill_dead_coins.py in the shape fetch_symbols uses. exchangeInfo does
+    not list them, so the end of the last traded hour stands in for deliveryDate.
+    """
+    # Imported here because backfill_dead_coins imports this file
+    from backfill_dead_coins import DEAD_COINS
+
+    coins = select_symbols([{"symbol": s, "status": "SETTLING"} for s in DEAD_COINS], wanted)
+    for coin in coins:
+        coin["deliveryDate"] = get_last_traded_ms(coin["symbol"], s3_bucket, s3_prefix) + interval_ms
+    return coins
 
 
 def get_cutoffs(symbol, status, oldest_ts, delivery_ms):
@@ -222,6 +254,9 @@ def get_cutoffs(symbol, status, oldest_ts, delivery_ms):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Backfill derivative history from the Binance archive into S3.")
     parser.add_argument("--symbols", help="comma-separated symbols to run, e.g. BTCUSDT,FTMUSDT (default: all)")
+    parser.add_argument("--dead", action="store_true",
+                        help="run the dead coins of backfill_dead_coins.py instead of exchangeInfo's symbols "
+                             "(load their klines first)")
     args = parser.parse_args()
     wanted = [x.strip().upper() for x in args.symbols.split(",") if x.strip()] if args.symbols else None
 
@@ -233,7 +268,10 @@ if __name__ == "__main__":
 
     with make_session() as session:
         failed = []  
-        symbols_data = select_symbols(fetch_symbols(session, STATUSES), wanted)
+        if args.dead:
+            symbols_data = dead_symbols(wanted, s3_bucket, s3_prefix, interval_ms)
+        else:
+            symbols_data = select_symbols(fetch_symbols(session, STATUSES), wanted)
         print(f"{len(symbols_data)} symbols: {[s['symbol'] for s in symbols_data]}")
         for s in symbols_data:
             symbol = s["symbol"]
@@ -259,7 +297,7 @@ if __name__ == "__main__":
                 end_date = pd.to_datetime(max(cutoffs.values()), unit="ms", utc=True).date()
 
                 if start_date > end_date:
-                    print(f"{symbol}: S3 already covers the archive range, nothing to backfill")
+                    print(f"{symbol}: archive starts {start_date}, after the end date {end_date}, nothing to backfill")
                     continue
 
                 frames = []
@@ -337,7 +375,10 @@ if __name__ == "__main__":
                 traceback.print_exc()
                 failed.append(symbol)
 
-    print(f"Failed symbols: {failed}")  
+    print(f"Failed symbols: {failed}") 
+    if failed:
+        sys.exit(1)
+         
 
 
 
