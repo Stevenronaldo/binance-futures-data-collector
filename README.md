@@ -134,7 +134,7 @@ Hive-style partition keys (`endpoint=`, `symbol=`, `year=`) let Athena use **par
 
 **Why yearly partitions?** The data is small per symbol (about 2 GB in total for ~650 symbols in December 2026). Monthly partitions would have produced thousands of ~6 KB files — the classic small-files problem, where per-file overhead dominates query time. Yearly partitions keep files a reasonable size while still letting time-bounded queries skip old years.
 
-**Old versions.** The bucket has versioning enabled, and the collector rewrites each live symbol's current-year files every day. A lifecycle rule on the prefix ([`infra/s3_lifecycle.tf`](infra/s3_lifecycle.tf)) deletes replaced versions after 30 days, so a bad write can still be undone for a month. That resource replaces the bucket's whole lifecycle configuration, so any other rule for the bucket must go in the same file.
+**Old versions.** The bucket has versioning enabled, and the collector rewrites each live symbol's current-year files every day. A lifecycle rule on the prefix ([`infra/s3.tf`](infra/s3.tf)) deletes replaced versions after 30 days, so a bad write can still be undone for a month. The lifecycle resource replaces the bucket's whole lifecycle configuration, so any other rule for the bucket must go in the same file.
 
 ### Watermark file
 
@@ -346,7 +346,7 @@ All AWS resources live in `infra/`, one file per concern. They were originally c
 | CloudWatch alarms | `binance-futures-collector-not-running`, `binance-futures-symbols-dlq-not-empty` |
 | SNS topic | `lambda-error-notification` |
 | Glue database | `binance_futures` (+ 7 external tables) |
-| S3 lifecycle rule | `expire-old-versions-<prefix>` on the data bucket (the bucket itself is not in Terraform) |
+| S3 bucket | `var.s3_bucket`: versioning, public access blocked, lifecycle rules `expire-old-versions-<prefix>` (replaced versions, 30 days) and `expire-athena-results` (query results, 30 days); protected with `prevent_destroy` (`infra/s3.tf`) |
 | IAM user (dbt) | `binance-futures-dbt` + inline policy `binance-futures-dbt-access` (`infra/dbt_iam.tf`) |
 | EC2 instance (optional) | `binance-futures-backfill`, only while `backfill_instance = true` (`infra/backfill_ec2.tf`) |
 
@@ -554,7 +554,7 @@ binance-futures-data-collector/
 │   ├── lambda.tf · iam.tf · events.tf · logs.tf · sns.tf · sqs.tf
 │   ├── athena.tf                # Glue database + 7 tables
 │   ├── symbols.json             # symbol list for Athena's partition projection
-│   ├── s3_lifecycle.tf          # expire old object versions after 30 days
+│   ├── s3.tf                    # data bucket: versioning, public access block, lifecycle rule
 │   ├── backfill_ec2.tf          # optional EC2 instance for the derivatives backfill
 │   ├── dbt_iam.tf               # least-privilege IAM user for dbt
 │   └── terraform.tfvars.example
