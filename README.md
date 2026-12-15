@@ -2,21 +2,23 @@
 
 An end-to-end data pipeline that collects **klines, funding rate, and derivatives** data from the Binance USDⓈ-M Futures API, stores it as Hive-partitioned Parquet in S3, and exposes it through an Athena serving layer, with a **dbt** project building a single **features matrix** designed for time-series analysis and ML model development.
 
-All infrastructure is defined in **Terraform**, every dataset is validated against an explicit schema before it is written, and every run is checked for data gaps and staleness, with alerts delivered through SNS.
+All infrastructure is defined in **Terraform**, every dataset is validated against an explicit schema before it is written, and every run is checked for data gaps and staleness. Quality issues are logged to CloudWatch; failures alert by email through SNS.
 
 ---
 
 ## Overview
 
-An AWS Lambda function runs once a day on an EventBridge schedule and collects **7 datasets per symbol** from the Binance Futures API. Raw data lands in S3 as Parquet, partitioned by endpoint, symbol, and year, and is queried through Glue/Athena external tables. A dbt project turns those tables into a single hourly feature matrix.
+Once a day, an EventBridge schedule starts a **dispatcher** Lambda. It lists the USDT perpetual futures from Binance's `exchangeInfo` and sends one SQS message per symbol. A **collector** Lambda handles one symbol per invocation and collects **7 datasets** for it from the Binance Futures API. Raw data lands in S3 as Parquet, partitioned by endpoint, symbol, and year, and is queried through Glue/Athena external tables. A dbt project turns those tables into a single hourly feature matrix.
 
 The pipeline has five layers:
 
-1. **Ingestion** — EventBridge-triggered Lambda pulls from the Binance API, with automatic retries for transient errors.
+1. **Ingestion** — EventBridge → dispatcher Lambda → SQS queue → collector Lambda (one symbol per invocation, up to 10 in parallel). Transient HTTP errors are retried inside the run; a symbol that fails is retried by SQS and, after 3 attempts, moved to a dead-letter queue.
 2. **Storage** — Hive-partitioned Parquet in S3 (`endpoint=` / `symbol=` / `year=`), loaded incrementally via watermarks and enforced against a per-endpoint schema.
 3. **Serving** — Glue Data Catalog external tables (partition projection) in Athena.
-4. **Transformation** — a dbt project (`binance_futures_dbt/`) with one staging view per table, a One Big Table feature-matrix view, and uniqueness tests.
-5. **Monitoring** — in-Lambda data quality checks, a failure destination, and a "didn't run" alarm, all routed to SNS.
+4. **Transformation** — a dbt project (`binance_futures_dbt/`) with one staging view per table, a One Big Table feature-matrix view, tests, and a coverage check.
+5. **Monitoring** — in-Lambda data quality checks logged to CloudWatch, plus alarms for a symbol that keeps failing, a failed dispatcher, and a schedule that stopped, routed to SNS email.
+
+**Symbols.** The dispatcher selects perpetuals quoted in USDT on a single coin (`quoteAsset` USDT, `contractType` PERPETUAL, `underlyingType` COIN; see `fetch_symbols` in [`src/utils.py`](src/utils.py)). The daily run sends the live ones (status `TRADING`, about 520 in December 2026). Delisted symbols (status `SETTLING`, about 135) are collected once by invoking the dispatcher with `{"statuses": ["SETTLING"]}`; for them the collector skips the derivatives endpoints, and their derivatives history comes from the archive (see [Scripts](#scripts)).
 
 Incremental loading is driven by a **per-symbol, per-endpoint watermark** stored as a small JSON file in S3. On the first run, each endpoint backfills its full available history; on every subsequent run, fetching resumes from the last recorded `startTime`, and new rows are upserted — deduplicating by the endpoint's time field so no rows are ever duplicated.
 
@@ -44,7 +46,10 @@ Incremental loading is driven by a **per-symbol, per-endpoint watermark** stored
 
 ```mermaid
 flowchart TD
-    EB["EventBridge<br/>daily 01:00 UTC"] --> L["AWS Lambda<br/>reserved concurrency 1"]
+    EB["EventBridge<br/>daily 01:00 UTC"] --> DSP["Dispatcher Lambda<br/>exchangeInfo → USDT perpetuals"]
+    DSP --> Q[["SQS queue<br/>one message per symbol"]]
+    Q --> L["Collector Lambda<br/>one symbol per invocation<br/>up to 10 in parallel"]
+    Q -. after 3 failed attempts .-> DLQ[["Dead-letter queue"]]
 
     L --> K[klines]
     L --> IP[index price klines]
@@ -59,25 +64,26 @@ flowchart TD
     S3 --> G["Glue Data Catalog<br/>7 external tables<br/>partition projection"]
     G --> DBT["dbt (Athena)<br/>7 staging views → features_matrix view"]
 
-    L -- quality check summary --> SNS[SNS topic → email]
-    L -. on failure .-> SNS
-    CW["CloudWatch alarm<br/>no invocations in 24h"] --> SNS
+    L -- quality issues --> CWL[CloudWatch Logs]
+    DLQ --> A1["CloudWatch alarm<br/>DLQ not empty"] --> SNS[SNS topic → email]
+    DSP -. on failure .-> SNS
+    CW["CloudWatch alarm<br/>no collector invocations in 24h"] --> SNS
 ```
 
 **Per endpoint, per symbol, each run:**
 
 1. Read the watermark JSON (`last_startTime`). Missing file → treated as first run.
 2. **First run:** klines / index price / funding rate paginate from 2019-09-05; derivatives fetch the last ~30 days.
-3. **Incremental run:** fetch from `last_startTime + 1`. For derivatives, a watermark older than Binance's ~30-day retention is clamped forward to the oldest available time (the lost range is reported as a gap in step 6).
+3. **Incremental run:** fetch from `last_startTime` minus `LOOKBACK_WINDOW` (default 2 days), so rows Binance publishes late are picked up on the next run; the upsert in step 7 deduplicates the overlap. For derivatives, a start older than Binance's ~30-day retention is clamped forward to the oldest available time (the lost range is reported as a gap in step 6).
 4. Report any columns Binance returned that are not in the endpoint's schema.
 5. **Enforce the schema** (`clean_df`): cast every column to its declared type, turn empty strings into null for nullable columns, fail on missing columns, unparseable values, or nulls in non-nullable columns, keep only the schema's columns, and deduplicate on the time field.
 6. Run gap and freshness checks (see [Monitoring](#monitoring--data-quality)).
 7. Upsert into the endpoint's yearly Parquet file(s) (read → concat → drop duplicates → sort → write).
 8. Write the new watermark.
 
-After all symbols are processed, the run publishes **one SNS summary** of all errors and quality issues (only when there is something to report).
+After all endpoints have run, quality issues are printed to CloudWatch Logs, one line each. If any endpoint failed, the invocation raises instead, with every error line (and that attempt's quality issues) in the exception message. SQS then retries the symbol: up to 3 attempts, about an hour apart, before the message moves to the dead-letter queue.
 
-**Long backfills:** if a run gets close to the Lambda timeout, it stops early after saving its watermarks. The next invocation resumes where it left off, so a large first-run backfill can be completed simply by invoking the function repeatedly.
+**Long backfills:** if an invocation gets close to the Lambda timeout, it stops before the next endpoint and raises. Watermarks of the finished endpoints are already saved, so the SQS retry resumes where it left off.
 
 One file is written **per endpoint, per symbol, per year**. The datasets are joined into a single wide table only in the dbt layer (see below), not at ingestion.
 
@@ -94,15 +100,17 @@ The derivatives endpoints ignore `startTime` on its own (they return the newest 
 
 ## Environment Variables
 
-These are set on the Lambda by Terraform:
+These are set on the Lambdas by Terraform:
 
-| Variable | Required | Default | Description |
-| :---- | :---- | :---- | :---- |
-| `S3_BUCKET` | ✅ | — | S3 bucket name where Parquet and watermark files are stored |
-| `SYMBOLS` | ✅ | — | Comma-separated list of trading pairs (e.g. `BTCUSDT,ETHUSDT`) |
-| `SNS_TOPIC_ARN` | ✅ | — | ARN of the SNS topic that receives the quality check summary |
-| `S3_PREFIX` | ❌ | `binance-futures` | Key prefix for all data and watermark files |
-| `PERIOD` | ❌ | `1h` | Aggregation period for klines & derivatives (`5m`, `15m`, `30m`, `1h`, `2h`, `4h`, `6h`, `12h`, `1d`) |
+| Variable | Lambda | Required | Default | Description |
+| :---- | :---- | :---- | :---- | :---- |
+| `S3_BUCKET` | collector | ✅ | — | S3 bucket name where Parquet and watermark files are stored |
+| `S3_PREFIX` | collector | ❌ | `binance-futures` | Key prefix for all data and watermark files |
+| `PERIOD` | collector | ❌ | `1h` | Aggregation period for klines & derivatives (`5m`, `15m`, `30m`, `1h`, `2h`, `4h`, `6h`, `12h`, `1d`) |
+| `LOOKBACK_WINDOW` | collector | ❌ | `2d` | How far before the watermark each run starts fetching, to pick up rows Binance publishes late (Terraform allows `12h`, `1d`, `2d`, `3d`, `7d`) |
+| `QUEUE_URL` | dispatcher | ✅ | — | SQS queue the symbol messages are sent to |
+
+Symbols are not configured: the dispatcher reads them from Binance on every run, and each SQS message carries one symbol and its status.
 
 Incremental fetching is bounded by the watermark, not a fixed row count. Funding rate ignores `PERIOD` (it has fixed settlement times).
 
@@ -124,7 +132,9 @@ s3://{S3_BUCKET}/{S3_PREFIX}/
 
 Hive-style partition keys (`endpoint=`, `symbol=`, `year=`) let Athena use **partition projection** to prune down to only the symbols and years a query touches.
 
-**Why yearly partitions?** The whole dataset is small (tens of MB). Monthly partitions would have produced thousands of ~6 KB files — the classic small-files problem, where per-file overhead dominates query time. Yearly partitions keep files a reasonable size while still letting time-bounded queries skip old years.
+**Why yearly partitions?** The data is small per symbol (about 2 GB in total for ~650 symbols in December 2026). Monthly partitions would have produced thousands of ~6 KB files — the classic small-files problem, where per-file overhead dominates query time. Yearly partitions keep files a reasonable size while still letting time-bounded queries skip old years.
+
+**Old versions.** The bucket has versioning enabled, and the collector rewrites each live symbol's current-year files every day. A lifecycle rule on the prefix ([`infra/s3_lifecycle.tf`](infra/s3_lifecycle.tf)) deletes replaced versions after 30 days, so a bad write can still be undone for a month. That resource replaces the bucket's whole lifecycle configuration, so any other rule for the bucket must go in the same file.
 
 ### Watermark file
 
@@ -172,7 +182,7 @@ The raw Parquet files are exposed as a queryable serving layer in the `binance_f
 
 Seven external tables (one per endpoint) sit over the S3 data, each using **partition projection** on two keys — partitions are computed at query time with zero maintenance (no crawlers, no `MSCK REPAIR`, no manual `ADD PARTITION`):
 
-- `symbol` — `enum` projection, values driven by the Terraform `symbols` variable, so adding a symbol is a one-line change plus `terraform apply`.
+- `symbol` — `enum` projection. The values come from [`infra/symbols.json`](infra/symbols.json), which [`scripts/list_symbols.py`](scripts/list_symbols.py) writes from the `symbol=` folders under `endpoint=klines/` in S3. A symbol missing from that list is invisible to Athena even when its files exist (see [Adding symbols](#adding-symbols)). Non-ASCII symbols such as `币安人生USDT` work.
 - `year` — `int` column with `date` projection, format `yyyy`, range `2019,NOW`, so new years appear automatically. Filter it as a number: `WHERE year = 2025` (no quotes).
 
 Partition pruning has been verified: for BTCUSDT klines, `WHERE year = 2025` scans 14% of the data, exactly that year's share of the rows.
@@ -214,7 +224,7 @@ The feature matrix is built by the dbt project in [`binance_futures_dbt/`](binan
 | Layer | Models | Materialization |
 | :---- | :---- | :---- |
 | Sources | the 7 external tables in `binance_futures` ([`models/_sources_binance_futures.yml`](binance_futures_dbt/models/_sources_binance_futures.yml)) | — (owned by Terraform) |
-| Staging | `stg_binance_futures__<table>`: one per source, light cleanup only | view |
+| Staging | `stg_binance_futures__<table>`: one per source, light cleanup only (klines also drops candles after a delisting, see below) | view |
 | Mart | `features_matrix`: the One Big Table | view |
 
 ### Feature Matrix (One Big Table)
@@ -227,8 +237,9 @@ Transformations:
 - **Funding-rate forward-fill** — funding settles every 8 h while other metrics are hourly. A `LAST_VALUE(...) IGNORE NULLS OVER (PARTITION BY symbol ORDER BY ts)` window carries the last known funding rate forward across the intervening hours. The frame is backward-looking only (`UNBOUNDED PRECEDING` to `CURRENT ROW`), so there is no look-ahead leakage. Hours before a symbol's first settlement have a null funding rate.
 - **Derived features** — `basis_rate` computed as `(close − index_close) / index_close`; taker long/short ratio derived inline from klines as `taker_buy_base / (volume − taker_buy_base)`. Values are not rounded.
 - **Redundancy pruning** — base-vs-quote duplicate columns (`sumOpenInterestValue`, `quote_volume`) and near-static fields (`CMCCirculatingSupply`) are dropped in favour of a single representative per concept.
+- **Delisted symbols** (in `stg_binance_futures__klines`) — after a delisting, Binance keeps returning candles with zero volume and a frozen price; `FTMUSDT` last traded on 2025-01-06 but had candles until December 2026. The staging model keeps only rows with `volume > 0`, so a dead symbol is not ranked as a live one. Raw data in S3 is unchanged. In a 33-symbol sample, only 4 zero-volume hours (all in 2019) fell between real trades.
 
-Every other table is **LEFT-joined** onto klines, so the matrix keeps the full kline history since 2019 (or the symbol's listing). Hours with no derivatives or index row have nulls in those columns instead of being dropped, so gaps stay visible. Archive-backfilled hours can also have null long/short ratios. Filter explicitly when building features, for example `WHERE sumopeninterest IS NOT NULL`.
+Every other table is **LEFT-joined** onto klines, so the matrix keeps the full kline history since 2019 (or the symbol's listing), and rows from other tables after a symbol's last trade drop out too. Hours with no derivatives or index row have nulls in those columns instead of being dropped, so gaps stay visible. Archive-backfilled hours can also have null long/short ratios. Filter explicitly when building features, for example `WHERE sumopeninterest IS NOT NULL`.
 
 The view does not expose `year`, and the forward-fill window needs earlier rows, so queries on it read every year; at this data size that is fine. Materializing it as a table is the next step if that changes.
 
@@ -249,6 +260,18 @@ Two kinds of tests, defined in [`models/staging/_stg_binance_futures__models.yml
 The data tests only check that rows are well-formed; a logic bug such as a forward-fill ordered the wrong way produces plausible values and passes them. Both unit tests were confirmed to fail on that kind of bug.
 
 Model and column descriptions live in the same YAML files; `dbt docs generate && dbt docs serve` shows them with the lineage graph.
+
+### Coverage check
+
+The data tests check only the rows that exist, so a symbol with half its history missing still passes them. [`analyses/coverage.sql`](binance_futures_dbt/analyses/coverage.sql) returns one row per symbol: first and last hour, row count and missing hours for klines and open interest, and an `issue` column that flags open interest that is missing, starts late, or ends early. Open interest stands in for the four derivatives tables, which the archive backfill fills from the same files.
+
+dbt compiles files in `analyses/` but never builds them. Run it by hand after a backfill, from `binance_futures_dbt/`:
+
+```bash
+dbt show --select coverage --limit 1000
+```
+
+or paste the SQL from `dbt compile --select coverage` (in `target/compiled/`) into Athena. Symbols with an `issue` can be backfilled again with `--symbols` (see [Scripts](#scripts)).
 
 ### Running dbt
 
@@ -280,23 +303,30 @@ Query results go to `s3://<bucket>/athena_result/`. Tables dbt materializes (non
 
 ## Monitoring & Data Quality
 
-Three independent signals cover the three ways the pipeline can go wrong:
+Each way the pipeline can go wrong has its own signal:
 
-| Failure mode | Detection | Alert |
+| Failure mode | Detection | Where it goes |
 | :---- | :---- | :---- |
-| Data arrives but has holes, is stale, or doesn't match the schema | In-Lambda schema enforcement + gap / freshness checks | One SNS summary per run |
-| Lambda runs but crashes | Lambda `OnFailure` async destination | SNS |
-| Lambda never runs (schedule broken/disabled) | CloudWatch alarm: `Invocations < 1` over 24 h, missing data treated as breaching | SNS |
+| Data arrives but has holes or is stale | In-Lambda gap / freshness checks | CloudWatch Logs, one line per issue |
+| A symbol keeps failing (API error, schema violation, timeout) | The invocation raises → SQS retries it (3 attempts) → dead-letter queue | CloudWatch alarm `binance-futures-symbols-dlq-not-empty` → SNS email |
+| The dispatcher fails | 2 async retries, then the Lambda `OnFailure` destination | SNS email |
+| Nothing runs (schedule broken/disabled) | CloudWatch alarm: collector `Invocations < 1` over 24 h, missing data treated as breaching | SNS email |
 
-**Why the third alarm?** A failure destination only fires when the function actually runs and fails. If the schedule stops triggering, nothing fails — the pipeline just goes silent — so "no runs" needs its own alarm.
+**Why the not-running alarm?** A failure destination only fires when the function actually runs and fails. If the schedule stops triggering, nothing fails — the pipeline just goes silent — so "no runs" needs its own alarm.
+
+**Why quality issues are not emailed.** They used to be, one email per symbol, and a gap email arrived every day for a different symbol. Most appear to be hours Binance publishes late, which the next run's `LOOKBACK_WINDOW` re-fetch fills: in a 58-symbol sample covering December 2025 to December 2026, only 1-2 one-hour gaps per derivatives table remained in the stored data. An alert that fires every day stops being read, so quality issues are logged, and permanent gaps are found with the [coverage check](#coverage-check). To count them in CloudWatch Logs Insights (log group `/aws/lambda/binance-futures-collector`):
+
+```
+filter @message like /Quality:/ | stats count() by bin(1d)
+```
 
 **Quality check details:**
 
 - **Gap check** — looks for missing intervals, starting from the previous watermark so the boundary between runs is checked too.
-- **Freshness check** — flags an endpoint whose latest row is older than expected; on a day with no new data, the previous watermark is checked instead.
+- **Freshness check** — flags an endpoint whose latest row is older than expected; on a day with no new data, the previous watermark is checked instead. Only for `TRADING` symbols: a delisted symbol is expected to stop.
 - **Funding rate** — only gaps longer than 8 h are flagged, because Binance can change a symbol's settlement interval.
 - **Extra columns** — columns Binance adds that are not in the schema are reported and dropped, so new API fields never change the stored files.
-- **Schema violations** — a missing column, an unparseable value, or a null in a non-nullable column fails that endpoint for the run (reported as an error); its watermark does not move, so it is retried on the next run.
+- **Schema violations** — a missing column, an unparseable value, or a null in a non-nullable column fails that endpoint (an error, not a quality issue). The other endpoints still run, then the invocation raises so SQS retries the symbol; the failed endpoint's watermark does not move.
 
 **Tip:** confirm the SNS email subscription with `--authenticate-on-unsubscribe true` so a stray click on an email's unsubscribe link can't silently remove it.
 
@@ -308,14 +338,17 @@ All AWS resources live in `infra/`, one file per concern. They were originally c
 
 | Resource | Name |
 | :---- | :---- |
-| Lambda function | `binance-futures-collector` |
-| IAM role | `binance-futures-collector-role` |
-| EventBridge rule | `binance-futures-collector-daily` |
-| CloudWatch log group | `/aws/lambda/binance-futures-collector` (30-day retention) |
-| CloudWatch alarm | `binance-futures-collector-not-running` |
+| Lambda functions | `binance-futures-dispatcher`, `binance-futures-collector` |
+| IAM roles | `binance-futures-dispatcher-role`, `binance-futures-collector-role` |
+| EventBridge rule | `binance-futures-collector-daily` (targets the dispatcher) |
+| SQS queues | `binance-futures-symbols` + dead-letter queue `binance-futures-symbols-dlq` |
+| CloudWatch log groups | `/aws/lambda/binance-futures-dispatcher`, `/aws/lambda/binance-futures-collector` (30-day retention) |
+| CloudWatch alarms | `binance-futures-collector-not-running`, `binance-futures-symbols-dlq-not-empty` |
 | SNS topic | `lambda-error-notification` |
 | Glue database | `binance_futures` (+ 7 external tables) |
+| S3 lifecycle rule | `expire-old-versions-<prefix>` on the data bucket (the bucket itself is not in Terraform) |
 | IAM user (dbt) | `binance-futures-dbt` + inline policy `binance-futures-dbt-access` (`infra/dbt_iam.tf`) |
+| EC2 instance (optional) | `binance-futures-backfill`, only while `backfill_instance = true` (`infra/backfill_ec2.tf`) |
 
 The `binance_futures_dbt` Glue database is not in Terraform: dbt creates and replaces its views on every run.
 
@@ -323,13 +356,13 @@ The `binance_futures_dbt` Glue database is not in Terraform: dbt creates and rep
 
 ```bash
 cd infra
-cp terraform.tfvars.example terraform.tfvars   # fill in bucket name, notification email, symbols
+cp terraform.tfvars.example terraform.tfvars   # fill in bucket name and notification email
 terraform init
 terraform plan
 terraform apply
 ```
 
-`terraform.tfvars` is gitignored so the bucket name and email address stay out of the repo.
+`terraform.tfvars` is gitignored so the bucket name and email address stay out of the repo. The Athena symbol list, [`infra/symbols.json`](infra/symbols.json), is tracked: it holds only public symbol names, and Terraform fails without it.
 
 The deployment zip is built by Terraform from `src/lambda_collector.py`, `src/lambda_dispatcher.py`, `src/endpoints.py`, and `src/utils.py` (`infra/data.tf`). A new file in `src/` must be added there too, or the Lambda fails on import.
 
@@ -337,11 +370,14 @@ The deployment zip is built by Terraform from `src/lambda_collector.py`, `src/la
 
 ## IAM Permissions
 
-The Lambda execution role (managed by Terraform) has:
+Each Lambda has its own execution role (managed by Terraform, [`infra/iam.tf`](infra/iam.tf)), with only what it needs:
 
-- `AWSLambdaBasicExecutionRole` — writing CloudWatch logs.
-- An inline S3 policy — read/write on the data prefix and list on the bucket.
-- An SNS publish policy — for the quality summary and the failure destination.
+| Role | Permissions |
+| :---- | :---- |
+| `binance-futures-collector-role` | `AWSLambdaBasicExecutionRole` (CloudWatch logs); S3 read/write on the data prefix and list on the bucket; receive, delete and read attributes on the symbols queue (needed by the SQS trigger) |
+| `binance-futures-dispatcher-role` | `AWSLambdaBasicExecutionRole`; `sqs:SendMessage` on the symbols queue (also covers batches); `sns:Publish` on the error topic, because the `OnFailure` destination publishes with the function's own role |
+
+The collector's policies:
 
 ```json
 [
@@ -357,8 +393,8 @@ The Lambda execution role (managed by Terraform) has:
   },
   {
     "Effect": "Allow",
-    "Action": "sns:Publish",
-    "Resource": "arn:aws:sns:<region>:<account-id>:lambda-error-notification"
+    "Action": ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"],
+    "Resource": "arn:aws:sqs:<region>:<account-id>:binance-futures-symbols"
   }
 ]
 ```
@@ -418,17 +454,18 @@ Because the layers carry the heavy libraries, the function package itself is onl
 
 ### Lambda Settings
 
-| Setting | Value |
-| :---- | :---- |
-| Runtime | Python 3.14 |
-| Handler | `lambda_collector.lambda_handler` (collector), `lambda_dispatcher.lambda_handler` (dispatcher) |
-| Memory | 512 MB |
-| Timeout | 600 s |
-| Architecture | x86_64 |
-| Reserved concurrency | 1 |
-| Async retry attempts | 2 (then `OnFailure` → SNS) |
+| Setting | Dispatcher | Collector |
+| :---- | :---- | :---- |
+| Handler | `lambda_dispatcher.lambda_handler` | `lambda_collector.lambda_handler` |
+| Trigger | EventBridge, daily 01:00 UTC | SQS, batch size 1, maximum concurrency 10 |
+| Memory | 256 MB | 512 MB |
+| Timeout | 60 s | 600 s |
+| Retries | 2 async retries, then `OnFailure` → SNS | 3 attempts; the message stays hidden for 3600 s (6 × the timeout) between them, then moves to the dead-letter queue (kept 14 days) |
+| Runtime / architecture | Python 3.14, x86_64 | Python 3.14, x86_64 |
 
-**Why reserved concurrency 1?** Each upsert reads a Parquet file, merges new rows, and writes it back. Two overlapping runs (for example a manual invoke during the scheduled one) could both read the same file, and the later write would drop the other run's rows. With concurrency 1, an extra async invoke waits its turn (Lambda queues and retries it), and an extra sync invoke is throttled.
+Both functions are built from the same zip. Messages wait at most 1 day in the main queue.
+
+**Why parallel workers are safe.** Each upsert reads a Parquet file, merges new rows, and writes it back, so two writers on the same file at once would lose one side's rows. Every file belongs to one symbol and each symbol gets one message per run, so two collector invocations never write the same file; a retry can't overlap the attempt before it, because the message stays hidden for longer than the timeout. The concurrency limit of 10 is there for Binance's request-weight limit (every request logs the used weight as a `[weight]` line). The one exception is `scripts/backfill_derivatives.py`, which writes the same derivatives files and can run across 01:00 UTC. A clash needs both to write the same file within seconds, so it is unlikely: lost collector rows are re-fetched on the next run (`LOOKBACK_WINDOW`), and lost archive rows can be found with the coverage check.
 
 ### Schedule
 
@@ -438,39 +475,42 @@ Because the layers carry the heavy libraries, the function package itself is onl
 | `PERIOD` | `1h` | 1-hour candles / derivatives aggregation |
 | Derivatives history | ~30 days | Binance only exposes recent derivatives data |
 
-Because incremental fetching is watermark-driven, the pipeline self-heals after missed runs for klines, index price klines, and funding rate — it simply fetches everything since the last success. **Derivatives are the exception:** Binance only serves ~30 days of history, so any outage longer than that leaves a permanent gap. After such an outage the collector clamps its start to the oldest available time, resumes on its own, and reports the lost range as a gap. The CloudWatch "not running" alarm exists to catch an outage long before that happens.
+Because incremental fetching is watermark-driven, the pipeline self-heals after missed runs for klines, index price klines, and funding rate — it simply fetches everything since the last success. **Derivatives are the exception:** Binance only serves ~30 days of history, so any outage longer than that leaves a permanent gap. After such an outage the collector clamps its start to the oldest available time, resumes on its own, and logs the lost range as a gap. The CloudWatch "not running" alarm exists to catch an outage long before that happens.
 
 ### Adding symbols
 
-1. Add the symbol to `symbols` in `terraform.tfvars` and run `terraform apply` (updates both the Lambda's `SYMBOLS` and the tables' partition projection).
-2. Invoke the Lambda — repeatedly if needed — until the backfill finishes; the stopped-early guard resumes each time.
-3. Optionally run `scripts/backfill_derivatives.py` to fill older derivatives history from the archive.
+1. **Collection is automatic.** The dispatcher reads the symbol list from Binance on every run, so a newly listed USDT perpetual is collected from the next 01:00 UTC run. Its first run fetches klines, index price and funding since listing, and the last ~30 days of derivatives.
+2. **Make it visible in Athena.** Run `python scripts/list_symbols.py` (rewrites `infra/symbols.json` from S3), then `terraform plan` and `terraform apply` from `infra/`: only the 7 tables' `projection.symbol.values` should change. Until then the data is collected but not queryable. There is no need to do this for each listing; refreshing before the data is next used is enough.
+3. **Optionally backfill older derivatives**, for example `python scripts/backfill_derivatives.py --symbols NEWUSDT`. A live symbol needs its first collector run before this.
+4. **Delisted symbols** are collected once by invoking the dispatcher with `{"statuses": ["SETTLING"]}`, then backfilled with the script like any other.
 
 The dbt models don't filter on symbols, so they pick up the new symbol without a change or a re-run.
-
-Note that without the archive backfill, a newly added symbol only gets derivatives history from ~30 days before it was added.
 
 ---
 
 ## Scripts
 
-One-off tools run locally (not part of the Lambda). They read the bucket, prefix, symbols, and period from the deployed Lambda's configuration.
+One-off tools run by hand (not part of the Lambdas). They read the bucket, prefix, and period from the deployed collector Lambda's configuration, so no bucket name is stored in the repo.
 
-- **`scripts/backfill_derivatives.py`** — fills derivatives history older than what the API serves, from the Binance public data archive (`data.binance.vision`, daily `metrics` files). For each symbol it downloads every day from the archive's first file up to the oldest row already in S3, verifies each zip against its `.CHECKSUM` file, keeps only rows on `PERIOD` boundaries, and upserts rows older than the existing data into the yearly files. It does not touch watermarks. The archive only provides open interest and the three long/short ratios, so other columns are null for these rows.
+- **`scripts/list_symbols.py`** — lists the `symbol=` folders under `endpoint=klines/` in S3 and writes them, sorted, to `infra/symbols.json` for Athena's partition projection. Raises if it finds no symbols, so a wrong prefix can't hide every table behind an empty list.
+- **`scripts/backfill_derivatives.py`** — fills derivatives history older than what the API serves, from the Binance public data archive (`data.binance.vision`, daily `metrics` files). Symbols come from `fetch_symbols` (`TRADING` and `SETTLING`), the same universe the dispatcher uses; `--symbols A,B` runs only those. For a live symbol it fills everything before the oldest row already in S3, and skips a live symbol with no S3 files yet (run the collector first). For a delisted symbol, endpoints without files are filled up to its delisting time (`deliveryDate`). Each zip is verified against its `.CHECKSUM` file, only rows on `PERIOD` boundaries are kept, and rows are upserted into the yearly files. It does not touch watermarks, and it prints the failed symbols at the end. The archive only provides open interest and the three long/short ratios, so other columns are null for these rows.
+
+  It needs to reach Binance and can run for days. [`infra/backfill_ec2.tf`](infra/backfill_ec2.tf) creates an optional EC2 instance for it: set `backfill_instance = true` in `terraform.tfvars` (not with `-var`, or a later plain apply deletes it mid-run) and connect with Session Manager; remove the line and apply again to delete it.
 - **`scripts/migrate_partitions.py`** — one-off migration from the original single-file-per-symbol layout to the `year=` partitioned layout (writes to `binance-futures-v2/`). Kept for reference; not needed for a new deployment.
 
 ---
 
 ## Error Handling
 
-- **Per-endpoint isolation:** each endpoint for each symbol runs inside its own `try` in `fetch_process`. If one fails (API error, schema violation), the rest of the run continues, and the error goes into the SNS summary and the return body.
+- **Unknown status:** a message whose status is not `TRADING` or `SETTLING` raises before anything is fetched, instead of silently collecting less; it ends up in the dead-letter queue.
+- **Per-endpoint isolation:** each endpoint runs inside its own `try` in `fetch_process`. If one fails (API error, schema violation), the other endpoints still run; then the invocation raises with every error line, so SQS retries the symbol.
 - **Transient HTTP errors:** all Binance calls go through one shared `requests.Session` with a `urllib3` `Retry` policy — up to 3 retries with exponential backoff on 429, 500, 502, 503, 504, timeouts, and connection errors. For 429 the `Retry-After` header is respected.
 - **Permanent HTTP errors:** 400 (bad request) and 418 (IP ban) are not retried; retrying a 418 would extend Binance's ban. The error message includes the status code and the start of the response body, so HTML error pages are reported as such.
 - **Missing watermark (first run):** `read_watermark` catches `NoSuchKey` → returns `None` → triggers a full backfill for that endpoint.
 - **No new data:** the endpoint returns `{"status": "no_new_data"}`; the freshness check still runs against the previous watermark.
-- **Stopped early:** with less than 30 s left, the run stops before the next endpoint and reports it; the next invocation continues from the watermarks.
-- **Unhandled failure:** after 2 async retries, routed to SNS through the Lambda `OnFailure` destination.
-- **Return body** always includes a per-symbol, per-endpoint summary, keyed by Binance endpoint name:
+- **Stopped early:** with less than 30 s left, the run stops before the next endpoint and raises; the SQS retry continues from the watermarks.
+- **Failures:** a collector invocation that raises is retried by SQS (3 attempts), then the message moves to the dead-letter queue and the DLQ alarm emails. A failed dispatcher run is retried twice, then routed to SNS through the `OnFailure` destination.
+- **Return body** of a successful collector run includes a per-endpoint summary for its symbol, keyed by Binance endpoint name (a derivatives endpoint skipped for a delisted symbol shows `{"status": "skipped"}`):
 
 ```json
 {
@@ -495,13 +535,16 @@ binance-futures-data-collector/
 │   ├── lambda_dispatcher.py   # Lambda: daily, lists USDT perpetuals, sends one SQS message per symbol
 │   ├── lambda_collector.py    # Lambda (SQS worker, one symbol): fetchers, schema enforcement, quality checks, watermarks
 │   ├── endpoints.py           # endpoint list + per-endpoint schemas (pure data)
-│   └── utils.py               # shared helpers: period → ms, Parquet upsert to S3
+│   └── utils.py               # shared helpers: Binance session + fetch_symbols, period → ms, Parquet upsert to S3
 ├── scripts/
+│   ├── list_symbols.py          # writes infra/symbols.json from the symbol folders in S3
 │   ├── backfill_derivatives.py  # one-off: older derivatives history from data.binance.vision
 │   └── migrate_partitions.py    # one-off: migration to the year= layout
+├── tests/                       # pytest, run from the repo root: dispatcher, collector handler, quality check, utils
 ├── binance_futures_dbt/
 │   ├── dbt_project.yml · profiles.yml · packages.yml
 │   ├── requirements.txt                  # pinned dbt-core + dbt-athena
+│   ├── analyses/coverage.sql             # per-symbol coverage check, run by hand
 │   └── models/
 │       ├── _sources_binance_futures.yml  # the 7 Glue tables as dbt sources
 │       ├── staging/                      # stg_binance_futures__* views, tests, docs
@@ -510,6 +553,9 @@ binance-futures-data-collector/
 │   ├── version.tf · providers.tf · variables.tf · data.tf
 │   ├── lambda.tf · iam.tf · events.tf · logs.tf · sns.tf · sqs.tf
 │   ├── athena.tf                # Glue database + 7 tables
+│   ├── symbols.json             # symbol list for Athena's partition projection
+│   ├── s3_lifecycle.tf          # expire old object versions after 30 days
+│   ├── backfill_ec2.tf          # optional EC2 instance for the derivatives backfill
 │   ├── dbt_iam.tf               # least-privilege IAM user for dbt
 │   └── terraform.tfvars.example
 ├── README.md
