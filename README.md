@@ -15,7 +15,7 @@ The pipeline has five layers:
 1. **Ingestion** — EventBridge → dispatcher Lambda → SQS queue → collector Lambda (one symbol per invocation, up to 10 in parallel). Transient HTTP errors are retried inside the run; a symbol that fails is retried by SQS and, after 3 attempts, moved to a dead-letter queue.
 2. **Storage** — Hive-partitioned Parquet in S3 (`endpoint=` / `symbol=` / `year=`), loaded incrementally via watermarks and enforced against a per-endpoint schema.
 3. **Serving** — Glue Data Catalog external tables (partition projection) in Athena.
-4. **Transformation** — a dbt project (`binance_futures_dbt/`) with one staging view per table, a One Big Table feature-matrix view, tests, and a coverage check.
+4. **Transformation** — a dbt project (`binance_futures_dbt/`) with one staging view per table, a One Big Table feature matrix stored as a table, tests, and a coverage check.
 5. **Monitoring** — in-Lambda data quality checks logged to CloudWatch, plus alarms for a symbol that keeps failing, a failed dispatcher, and a schedule that stopped, routed to SNS email.
 
 **Symbols.** The dispatcher selects perpetuals quoted in USDT on a single coin (`quoteAsset` USDT, `contractType` PERPETUAL, `underlyingType` COIN; see `fetch_symbols` in [`src/utils.py`](src/utils.py)). The daily run sends the live ones (status `TRADING`, about 520 in December 2026). Delisted symbols (status `SETTLING`, about 135) are collected once by invoking the dispatcher with `{"statuses": ["SETTLING"]}`; for them the collector skips the derivatives endpoints, and their derivatives history comes from the archive (see [Scripts](#scripts)).
@@ -62,7 +62,7 @@ flowchart TD
     D --> S3
 
     S3 --> G["Glue Data Catalog<br/>7 external tables<br/>partition projection"]
-    G --> DBT["dbt (Athena)<br/>7 staging views → features_matrix view"]
+    G --> DBT["dbt (Athena)<br/>7 staging views → features_matrix table"]
 
     L -- quality issues --> CWL[CloudWatch Logs]
     DLQ --> A1["CloudWatch alarm<br/>DLQ not empty"] --> SNS[SNS topic → email]
@@ -225,7 +225,7 @@ The feature matrix is built by the dbt project in [`binance_futures_dbt/`](binan
 | :---- | :---- | :---- |
 | Sources | the 7 external tables in `binance_futures` ([`models/_sources_binance_futures.yml`](binance_futures_dbt/models/_sources_binance_futures.yml)) | — (owned by Terraform) |
 | Staging | `stg_binance_futures__<table>`: one per source, light cleanup only (klines also drops candles after a delisting, see below) | view |
-| Mart | `features_matrix`: the One Big Table | view |
+| Mart | `features_matrix`: the One Big Table | table |
 
 ### Feature Matrix (One Big Table)
 
@@ -241,7 +241,12 @@ Transformations:
 
 Every other table is **LEFT-joined** onto klines, so the matrix keeps the full kline history since 2019 (or the symbol's listing), and rows from other tables after a symbol's last trade drop out too. Hours with no derivatives or index row have nulls in those columns instead of being dropped, so gaps stay visible. Archive-backfilled hours can also have null long/short ratios. Filter explicitly when building features, for example `WHERE sumopeninterest IS NOT NULL`.
 
-The view does not expose `year`, and the forward-fill window needs earlier rows, so queries on it read every year; at this data size that is fine. Materializing it as a table is the next step if that changes.
+`features_matrix` is stored as a table, not a view. As a view, every query repeated the seven-table join over about 38,000 possible `symbol`/`year` partitions (687 symbols × 8 years × 7 tables), and S3 throttled the dbt tests that ran at the same time (`HIVE_S3_THROTTLING`). As a table, the join runs once per build and queries read the stored result.
+
+Two consequences:
+
+- **It is only as fresh as the last `dbt build`.** Rebuild it before training or analysis.
+- **A rebuild drops the old table before creating the new one**, so if the build fails, the table is missing until the next successful run. If S3 throttles the build, run `dbt build --select features_matrix --threads 1`.
 
 ### Tests
 
@@ -293,11 +298,11 @@ or paste the SQL from `dbt compile --select coverage` (in `target/compiled/`) in
    ```bash
    dbt deps     # installs dbt_utils
    dbt debug    # checks the profile and the Athena connection
-   dbt build    # builds the views and runs all tests in dependency order (24 data + 2 unit)
+   dbt build    # builds the views and the table, and runs all tests in dependency order (24 data + 2 unit)
    ```
    `dbt build` runs each model's unit tests before building it and its data tests right after, and skips downstream models when a test fails. `dbt run` and `dbt test` do the two halves separately.
 
-Query results go to `s3://<bucket>/athena_result/`. Tables dbt materializes (none yet; all models are views) would go to `s3://<bucket>/dbt/`.
+Query results go to `s3://<bucket>/athena_result/`. The data of `features_matrix`, the only model stored as a table, goes to `s3://<bucket>/dbt/`.
 
 ---
 
@@ -350,7 +355,7 @@ All AWS resources live in `infra/`, one file per concern. They were originally c
 | IAM user (dbt) | `binance-futures-dbt` + inline policy `binance-futures-dbt-access` (`infra/dbt_iam.tf`) |
 | EC2 instance (optional) | `binance-futures-backfill`, only while `backfill_instance = true` (`infra/backfill_ec2.tf`) |
 
-The `binance_futures_dbt` Glue database is not in Terraform: dbt creates and replaces its views on every run.
+The `binance_futures_dbt` Glue database is not in Terraform: dbt creates and replaces its views and table on every run.
 
 **Setup:**
 
@@ -568,7 +573,7 @@ binance-futures-data-collector/
 ## Notes
 
 - All timestamps are stored in **UTC** (Unix epoch milliseconds), unmodified; hour alignment happens on read.
-- Each endpoint lands in its **own files**. The datasets are joined into a wide feature matrix by the dbt `features_matrix` view at query time, not when the data is collected.
+- Each endpoint lands in its **own files**. The datasets are joined into a wide feature matrix by the dbt `features_matrix` table when dbt runs, not when the data is collected.
 - The upsert logic uses `keep="last"` deduplication, so re-running the function for an overlapping window is safe and idempotent.
 - Binance rate limits apply. Fetch loops `time.sleep(0.3)` between pages, and 429 responses are retried only after the `Retry-After` delay (ignoring 429s can trigger a temporary IP ban, HTTP 418).
 - `PERIOD` affects klines and derivatives only; funding rate settles on Binance's fixed schedule.
