@@ -17,7 +17,11 @@ models:
           - not_null
 
   - name: stg_binance_futures__index_price_klines
-    description: One row per symbol per period of USDⓈ-M index price candles.
+    description: >
+      One row per symbol per period of USDⓈ-M index price candles.
+      Dead coins (scripts/backfill_dead_coins.py) can have index rows long after their delisting,
+      e.g. LUNAUSDT up to 2026-11 although trading ended 2022-05. Join this model onto klines,
+      as features_matrix does; don't start from it.
     data_tests:
       - dbt_utils.unique_combination_of_columns:
           arguments:
