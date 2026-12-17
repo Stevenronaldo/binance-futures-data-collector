@@ -35,6 +35,19 @@ def get_variables(lambda_function):
     period = config["Environment"]["Variables"]["PERIOD"]
     return s3_bucket, s3_prefix, period
 
+def list_archive_keys(session, prefix):
+    """
+    Return the archive keys (file paths) directly under a prefix, or [] if there are none.
+
+    Only the first page is read: at most 1000 keys, in alphabetical order. That covers over 40 years
+    of monthly files, and the oldest daily file is always on it. It is not a full list of daily files.
+    """
+    params = {"delimiter": "/", "prefix": prefix}
+    response = session.get(BUCKET_URL, params=params, timeout=30)
+    response.raise_for_status()
+    root = ET.fromstring(response.content)
+    return [key.text for key in root.findall("s3:Contents/s3:Key", S3_NS)]
+
 def get_oldest_archive_date(symbol, session):
     """
     Return the date of the oldest daily metrics file for a symbol,
@@ -45,11 +58,7 @@ def get_oldest_archive_date(symbol, session):
     """
     prefix = f"data/futures/um/daily/metrics/{symbol}/"
 
-    params = {"delimiter": "/", "prefix": prefix}
-    response = session.get(BUCKET_URL, params=params, timeout=30)
-    response.raise_for_status()
-    root = ET.fromstring(response.content)
-    keys = [key.text for key in root.findall("s3:Contents/s3:Key", S3_NS)]
+    keys = list_archive_keys(session, prefix)
 
     dates = []
     for key in keys:
@@ -105,42 +114,21 @@ def verify_checksum(zip_bytes, checksum_text, expected_filename):
     actual_hash = hashlib.sha256(zip_bytes).hexdigest()
     return actual_hash.lower() == expected_hash.lower()
 
-def fetch_verified_zip(session, symbol, day):
-    """
-    Download one day's zip and verify it.
- 
-    Returns:
-        bytes -> the verified zip
-        None  -> the file doesn't exist for this day (404)
-    Raises:
-        RuntimeError if the checksum still fails after MAX_ATTEMPTS.
-    """
-    MAX_ATTEMPTS = 3
-
-    zip_url = f"{BASE_URL}/{symbol}/{symbol}-metrics-{day.isoformat()}.zip"
-    checksum_url = f"{zip_url}.CHECKSUM"
-    expected_filename = zip_url.split("/")[-1]
-
-    checksum_response = download(session, checksum_url)
-    if checksum_response is None:
-        return None
-    checksum_text = checksum_response.text
-
-    for attempt in range(1, MAX_ATTEMPTS + 1):
-        zip_response = download(session, zip_url)
-        if zip_response is None:
-            return None
-
-        zip_bytes = zip_response.content  # bytes, not .text
-        if verify_checksum(zip_bytes, checksum_text, expected_filename):
-            return zip_bytes
-
-        print(f"Checksum mismatch for {expected_filename} (attempt {attempt})")
+def fetch_zip(session, url, max_attempts=3):
+    """Download a zip and verify it against its .CHECKSUM file. Raise if it keeps failing."""
+    checksum = download(session, f"{url}.CHECKSUM")
+    if checksum is None:
+        raise FileNotFoundError(f"no checksum file for {url}")
+    for attempt in range(1, max_attempts + 1):
+        response = download(session, url)
+        if response is None:
+            raise FileNotFoundError(url)
+        if verify_checksum(response.content, checksum.text, url.split("/")[-1]):
+            return response.content
+        print(f"Checksum mismatch for {url} (attempt {attempt})")
         time.sleep(2)
- 
-    raise RuntimeError(
-        f"Checksum failed {MAX_ATTEMPTS} times for {expected_filename}"
-    )
+    raise RuntimeError(f"Checksum failed {max_attempts} times for {url}")
+
 
 def unzip_to_df(zip_bytes, expected_csv_name):
     """
@@ -307,13 +295,13 @@ if __name__ == "__main__":
                 print(f"{symbol} end date: {end_date}")
 
                 while current <= end_date:
-                    zip_bytes = fetch_verified_zip(session, symbol, current)
-                    if zip_bytes is None:
+                    name = f"{symbol}-metrics-{current.isoformat()}"
+                    try:
+                        zip_bytes = fetch_zip(session, f"{BASE_URL}/{symbol}/{name}.zip")
+                    except FileNotFoundError:
                         missing_days.append(current)
                     else:
-                        expected_csv_name = f"{symbol}-metrics-{current.isoformat()}.csv"
-                        df = unzip_to_df(zip_bytes, expected_csv_name)
-                        frames.append(df)
+                        frames.append(unzip_to_df(zip_bytes, f"{name}.csv"))
                     time.sleep(0.3)
                     current += timedelta(days=1)
 
@@ -378,11 +366,3 @@ if __name__ == "__main__":
     print(f"Failed symbols: {failed}") 
     if failed:
         sys.exit(1)
-         
-
-
-
-
-
-
-

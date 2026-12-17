@@ -14,20 +14,18 @@ import io
 import sys
 import time
 import traceback
-import xml.etree.ElementTree as ET
 import zipfile
 
 import pandas as pd
 
 # Importing backfill_derivatives also puts src/ on sys.path, so it must come before utils and endpoints
 from backfill_derivatives import (
-    BUCKET_URL, S3_NS, download, get_variables, lambda_function, s3, verify_checksum,
+    get_variables, lambda_function, s3, fetch_zip, list_archive_keys
 )
-from endpoints import FUNDING_RATE_SCHEMA, KLINES_SCHEMA
+from endpoints import FUNDING_RATE_SCHEMA, KLINES_SCHEMA, INDEX_PRICE_KLINES_SCHEMA
 from utils import calculate_period_ms, make_session, upsert_to_s3
 
 ARCHIVE_URL = "https://data.binance.vision"
-MAX_ATTEMPTS = 3
 HOUR_MS = 3_600_000
 
 # {symbol: last month to load, or None for every month in the archive}
@@ -62,6 +60,14 @@ DATASETS = {
         "time_field": "fundingTime",
         "schema": FUNDING_RATE_SCHEMA,
     },
+    "indexPriceKlines": {
+        "folder": "data/futures/um/monthly/indexPriceKlines/{symbol}/{period}/",
+        "file": "{symbol}-{period}-{month}",
+        "columns": ['open_time', 'open', 'high', 'low', 'close', None, 'close_time', 
+                    None, None, None, None, None],
+        "time_field": "open_time",
+        "schema": INDEX_PRICE_KLINES_SCHEMA,
+    },
 }
 
 
@@ -78,30 +84,10 @@ def select_coins(wanted):
 def list_months(session, dataset, symbol, period):
     """Return the months ("2022-05") the archive has for this symbol, up to its limit in DEAD_COINS."""
     prefix = DATASETS[dataset]["folder"].format(symbol=symbol, period=period)
-    response = session.get(BUCKET_URL, params={"delimiter": "/", "prefix": prefix}, timeout=30)
-    response.raise_for_status()
-    root = ET.fromstring(response.content)
-    # One page holds 1000 keys, over 40 years of monthly files, so there is no second page to read
-    keys = [key.text for key in root.findall("s3:Contents/s3:Key", S3_NS)]
+    keys = list_archive_keys(session, prefix)
     months = sorted(k.removesuffix(".zip")[-7:] for k in keys if k.endswith(".zip"))
     last_month = DEAD_COINS[symbol]
     return [m for m in months if last_month is None or m <= last_month]
-
-
-def fetch_zip(session, url):
-    """Download a zip and verify it against its .CHECKSUM file. Raise if it keeps failing."""
-    checksum = download(session, f"{url}.CHECKSUM")
-    if checksum is None:
-        raise FileNotFoundError(f"no checksum file for {url}")
-    for attempt in range(1, MAX_ATTEMPTS + 1):
-        response = download(session, url)
-        if response is None:
-            raise FileNotFoundError(url)
-        if verify_checksum(response.content, checksum.text, url.split("/")[-1]):
-            return response.content
-        print(f"Checksum mismatch for {url} (attempt {attempt})")
-        time.sleep(2)
-    raise RuntimeError(f"Checksum failed {MAX_ATTEMPTS} times for {url}")
 
 
 def parse_zip(zip_bytes, csv_name, columns):
@@ -174,15 +160,19 @@ def write_years(dataset, symbol, df, s3_bucket, s3_prefix):
 def describe(symbol, data, period_ms):
     """Print what was downloaded, so a hole is visible before and after the upload."""
     when = lambda ms: f"{pd.to_datetime(ms, unit='ms', utc=True):%Y-%m-%d %H:%M}"
-    (klines, kline_months), (funding, funding_months) = data["klines"], data["fundingRate"]
+    count_gaps = lambda times: int((times.diff().dropna() > period_ms).sum())
+    (klines, kline_months), (funding, funding_months), (index, index_months) = data["klines"], data["fundingRate"], data["indexPriceKlines"]
     traded = klines[klines["volume"] > 0]
-    gaps = int((klines["open_time"].diff().dropna() > period_ms).sum())
     print(f"{symbol} klines: {len(klines)} rows, {len(traded)} with volume, "
           f"traded {when(traded['open_time'].min())} to {when(traded['open_time'].max())}, "
-          f"last traded close {traded['close'].iloc[-1]}, gaps {gaps}")
+          f"last traded close {traded['close'].iloc[-1]}, gaps {count_gaps(klines['open_time'])}")
     print(f"{symbol} fundingRate: {len(funding)} rows, "
           f"{when(funding['fundingTime'].min())} to {when(funding['fundingTime'].max())}, "
           f"months without a file: {sorted(set(kline_months) - set(funding_months))}")
+    print(f"{symbol} indexPriceKlines: {len(index)} rows, "
+          f"{when(index['open_time'].min())} to {when(index['open_time'].max())}, "
+          f"last close {index['close'].iloc[-1]}, gaps {count_gaps(index['open_time'])}, "
+          f"months without a file: {sorted(set(kline_months) - set(index_months))}")
 
 
 def main():
