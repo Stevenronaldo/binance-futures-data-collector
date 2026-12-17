@@ -75,9 +75,9 @@ models:
         data_tests:
           - not_null
       - name: sumopeninterest
-        description: Total open interest in contracts, i.e. in the base asset (BTC for BTCUSDT), not USD.
+        description: Total open interest in contracts, i.e. in the base asset (BTC for BTCUSDT), not USD. A 0 is turned into null (NULLIF), because it means missing, not a real value.
       - name: sumopeninterestvalue
-        description: The same open interest valued in USDT (quote asset).
+        description: The same open interest valued in USDT (quote asset). A 0 is turned into null (NULLIF), because it means missing, not a real value.
       - name: cmccirculatingsupply
         description: >
           Circulating supply of the base asset from CoinMarketCap. Nullable, and null for
@@ -107,7 +107,7 @@ models:
       - name: shortaccount
         description: Share of accounts with a net short position (0 to 1). Null for archive-backfilled rows.
       - name: longshortratio
-        description: longaccount / shortaccount. Above 1 means more accounts are long than short.
+        description: longaccount / shortaccount. Above 1 means more accounts are long than short. A 0 is turned into null (NULLIF), because it means missing, not a real value.
 
   - name: stg_binance_futures__top_ls_account_ratio
     description: >
@@ -135,7 +135,7 @@ models:
       - name: shortaccount
         description: Share of top-trader accounts that are net short (0 to 1). Null for archive-backfilled rows.
       - name: longshortratio
-        description: longaccount / shortaccount for top traders, counted by accounts.
+        description: longaccount / shortaccount for top traders, counted by accounts. A 0 is turned into null (NULLIF), because it means missing, not a real value.
 
   - name: stg_binance_futures__top_ls_position_ratio
     description: >
@@ -165,7 +165,7 @@ models:
           Despite the name, the share of top traders' total position size that is short (0 to 1).
           Null for archive-backfilled rows.
       - name: longshortratio
-        description: longaccount / shortaccount, i.e. long position size relative to short position size.
+        description: longaccount / shortaccount, i.e. long position size relative to short position size. A 0 is turned into null (NULLIF), because it means missing, not a real value.
 
 unit_tests:
   - name: funding_rate_rounds_to_hour
