@@ -1,6 +1,6 @@
 select
   longaccount,
-  longshortratio,
+  NULLIF(longshortratio, 0) as longshortratio,
   shortaccount,
   "timestamp",
   symbol,

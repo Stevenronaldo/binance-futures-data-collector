@@ -1,6 +1,6 @@
 select
-  sumopeninterest,
-  sumopeninterestvalue,
+  NULLIF(sumopeninterest, 0) as sumopeninterest,
+  NULLIF(sumopeninterestvalue, 0) as sumopeninterestvalue,
   cmccirculatingsupply,
   "timestamp",
   symbol,
