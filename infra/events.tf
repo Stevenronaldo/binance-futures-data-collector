@@ -10,7 +10,7 @@ resource "aws_cloudwatch_event_rule" "daily" {
   event_bus_name      = "default"
   force_destroy       = false
   name                = "binance-futures-collector-daily"
-  schedule_expression = "cron(0 1 * * ? *)"
+  schedule_expression = "cron(5 0 * * ? *)"
   state               = "ENABLED"
   tags                = {}
 }
