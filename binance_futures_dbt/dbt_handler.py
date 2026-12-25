@@ -14,6 +14,9 @@ from dbt.cli.main import dbtRunner, dbtRunnerResult
 DBT_ARGS = ["build", "--target", "ci", "--project-dir", "/var/task"]
 BAD = {"error", "fail"}          # statuses that mean this node is broken
 
+def slowest_nodes(res: dbtRunnerResult, n=5):
+    """Return the n slowest nodes in the result, as (name, execution_time) tuples."""
+    return [(r.node.name, round(float(r.execution_time), 1)) for r in sorted(res.result, key=lambda r: r.execution_time or 0, reverse=True)[:n]]
 
 def handler(event, context):
     start = time.monotonic()
@@ -28,12 +31,14 @@ def handler(event, context):
     counts = Counter(statuses.values())
     failed = [f"{name} ({s})" for name, s in statuses.items() if s in BAD]
     warned = [name for name, s in statuses.items() if s == "warn"]
+    slowest = slowest_nodes(res, n=5)
 
     summary = {
         "status": "ok" if res.success else "failed",
         "counts": dict(counts),
         "failed": failed,
         "warned": warned,
+        "slowest": slowest,
         "elapsed_s": elapsed,
         "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
