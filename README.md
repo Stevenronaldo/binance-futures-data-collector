@@ -15,8 +15,8 @@ The pipeline has five layers:
 1. **Ingestion** — EventBridge → dispatcher Lambda → SQS queue → collector Lambda (one symbol per invocation, up to 10 in parallel). Transient HTTP errors are retried inside the run; a symbol that fails is retried by SQS and, after 3 attempts, moved to a dead-letter queue.
 2. **Storage** — Hive-partitioned Parquet in S3 (`endpoint=` / `symbol=` / `year=`), loaded incrementally via watermarks and enforced against a per-endpoint schema.
 3. **Serving** — Glue Data Catalog external tables (partition projection) in Athena.
-4. **Transformation** — a dbt project (`binance_futures_dbt/`) with one staging view per table, a One Big Table feature matrix stored as a table, tests, and a coverage check.
-5. **Monitoring** — in-Lambda data quality checks logged to CloudWatch, plus alarms for a symbol that keeps failing, a failed dispatcher, and a schedule that stopped, routed to SNS email.
+4. **Transformation** — a dbt project (`binance_futures_dbt/`) with one staging view per table, a One Big Table feature matrix stored as a table, tests, and a coverage check. It runs daily in its own Lambda, from a container image.
+5. **Monitoring** — in-Lambda data quality checks logged to CloudWatch, plus alarms for a symbol that keeps failing, a failed dispatcher, a failed dbt build, and a schedule that stopped, routed to SNS email.
 
 **Symbols.** The dispatcher selects perpetuals quoted in USDT on a single coin (`quoteAsset` USDT, `contractType` PERPETUAL, `underlyingType` COIN; see `fetch_symbols` in [`src/utils.py`](src/utils.py)). The daily run sends the live ones (status `TRADING`, about 520 in December 2026). Delisted symbols (status `SETTLING`, about 135) are collected once by invoking the dispatcher with `{"statuses": ["SETTLING"]}`; for them the collector skips the derivatives endpoints, and their derivatives history comes from the archive (see [Scripts](#scripts)).
 
@@ -46,7 +46,7 @@ Incremental loading is driven by a **per-symbol, per-endpoint watermark** stored
 
 ```mermaid
 flowchart TD
-    EB["EventBridge<br/>daily 01:00 UTC"] --> DSP["Dispatcher Lambda<br/>exchangeInfo → USDT perpetuals"]
+    EB["EventBridge<br/>daily 00:05 UTC"] --> DSP["Dispatcher Lambda<br/>exchangeInfo → USDT perpetuals"]
     DSP --> Q[["SQS queue<br/>one message per symbol"]]
     Q --> L["Collector Lambda<br/>one symbol per invocation<br/>up to 10 in parallel"]
     Q -. after 3 failed attempts .-> DLQ[["Dead-letter queue"]]
@@ -63,11 +63,14 @@ flowchart TD
 
     S3 --> G["Glue Data Catalog<br/>7 external tables<br/>partition projection"]
     G --> DBT["dbt (Athena)<br/>7 staging views → features_matrix table"]
+    EB2["EventBridge<br/>daily 00:20 UTC"] --> DL["dbt Lambda<br/>container image from ECR"]
+    DL -- dbt build --> DBT
 
     L -- quality issues --> CWL[CloudWatch Logs]
     DLQ --> A1["CloudWatch alarm<br/>DLQ not empty"] --> SNS[SNS topic → email]
     DSP -. on failure .-> SNS
-    CW["CloudWatch alarm<br/>no collector invocations in 24h"] --> SNS
+    CW["CloudWatch alarm<br/>no collector or dbt invocations in 24h"] --> SNS
+    DL -. on error .-> A2["CloudWatch alarm<br/>dbt failed"] --> SNS
 ```
 
 **Per endpoint, per symbol, each run:**
@@ -245,7 +248,7 @@ Every other table is **LEFT-joined** onto klines, so the matrix keeps the full k
 
 Two consequences:
 
-- **It is only as fresh as the last `dbt build`.** Rebuild it before training or analysis.
+- **It is only as fresh as the last `dbt build`.** The [dbt Lambda](#daily-run-in-lambda) rebuilds it every day at 00:20 UTC. Rebuild it by hand if you need newer data or have just run a backfill.
 - **A rebuild drops the old table before creating the new one**, so if the build fails, the table is missing until the next successful run. If S3 throttles the build, run `dbt build --select features_matrix --threads 1`.
 
 ### Tests
@@ -304,6 +307,47 @@ or paste the SQL from `dbt compile --select coverage` (in `target/compiled/`) in
 
 Query results go to `s3://<bucket>/athena_result/`. The data of `features_matrix`, the only model stored as a table, goes to `s3://<bucket>/dbt/`.
 
+### Daily run in Lambda
+
+The `binance-futures-dbt` Lambda runs `dbt build` every day at 00:20 UTC, 15 minutes after the collector starts. [`dbt_handler.py`](binance_futures_dbt/dbt_handler.py) runs dbt once, prints a JSON summary (counts, failed and warned nodes, the five slowest nodes), and raises if anything failed.
+
+- **The gap is a fixed time, not a dependency.** The collector normally finishes within a few minutes. A symbol that fails is only retried by SQS after an hour, so its new rows reach `features_matrix` on the next day's run.
+- **Container image, not a zip.** dbt and its dependencies are too large for a Lambda zip (250 MB unzipped, layers included). The [`Dockerfile`](binance_futures_dbt/Dockerfile) installs the pinned requirements before copying the project, so a change to a model does not reinstall dbt.
+- **Only `/tmp` is writable in Lambda,** so the image points dbt's target and log folders there.
+- **The locks are replaced before dbt is imported.** dbt creates `multiprocessing` locks, which need `/dev/shm`, and Lambda does not have it. dbt only uses threads, so the handler swaps in `threading` locks. The order matters: dbt creates one of the locks while it is being imported.
+- **Credentials** come from the Lambda's role, through the `ci` target in [`profiles.yml`](binance_futures_dbt/profiles.yml). The local `dev` target uses the `dbt` AWS CLI profile.
+- **Failures:** Lambda retries a failed run up to twice, and the `binance-futures-dbt-failed` alarm sends an email.
+
+**Releasing a change.** The image contains the models, so a change to SQL or to the handler needs a new image. Tags are the git commit and cannot be overwritten, so commit first. From `binance_futures_dbt/`:
+
+```bash
+TAG=$(git rev-parse --short HEAD)
+docker build --platform linux/amd64 --provenance=false -t binance-futures-dbt:$TAG .
+
+# Test it without /dev/shm, like Lambda. Expect "status": "ok" in the summary.
+docker run --rm --ipc=none -e DBT_REGION=ap-southeast-1 -e DBT_S3_BUCKET=dummy \
+  --entrypoint python binance-futures-dbt:$TAG -c "
+import dbt_handler as h
+h.DBT_ARGS = ['compile', '--target', 'ci', '--project-dir', '/var/task', '--no-populate-cache', '--no-introspect']
+h.handler({}, None)"
+
+REPO=$(terraform -chdir=../infra output -raw ecr_repository_url)
+aws ecr get-login-password --region ap-southeast-1 | docker login --username AWS --password-stdin ${REPO%%/*}
+docker tag binance-futures-dbt:$TAG $REPO:$TAG
+docker push $REPO:$TAG
+```
+
+Then set `dbt_image_tag` in [`infra/variables.tf`](infra/variables.tf) to the new tag and run `terraform apply`. To go back to an older version, set the old tag and apply again.
+
+To run it by hand:
+
+```bash
+aws lambda invoke --function-name binance-futures-dbt --invocation-type Event --region ap-southeast-1 /dev/stdout
+aws logs tail /aws/lambda/binance-futures-dbt --follow --region ap-southeast-1
+```
+
+`Event` returns immediately. A synchronous call times out in the CLI after 60 seconds, and the CLI may then start the function again.
+
 ---
 
 ## Monitoring & Data Quality
@@ -315,9 +359,12 @@ Each way the pipeline can go wrong has its own signal:
 | Data arrives but has holes or is stale | In-Lambda gap / freshness checks | CloudWatch Logs, one line per issue |
 | A symbol keeps failing (API error, schema violation, timeout) | The invocation raises → SQS retries it (3 attempts) → dead-letter queue | CloudWatch alarm `binance-futures-symbols-dlq-not-empty` → SNS email |
 | The dispatcher fails | 2 async retries, then the Lambda `OnFailure` destination | SNS email |
-| Nothing runs (schedule broken/disabled) | CloudWatch alarm: collector `Invocations < 1` over 24 h, missing data treated as breaching | SNS email |
+| dbt fails (model error, failed test, timeout) | The handler raises → CloudWatch alarm `binance-futures-dbt-failed`: `Errors > 0` in 1 h, missing data treated as not breaching | SNS email |
+| Nothing runs (schedule broken/disabled) | CloudWatch alarms `binance-futures-collector-not-running` and `binance-futures-dbt-not-running`: `Invocations < 1` over 24 h, missing data treated as breaching | SNS email |
 
 **Why the not-running alarm?** A failure destination only fires when the function actually runs and fails. If the schedule stops triggering, nothing fails — the pipeline just goes silent — so "no runs" needs its own alarm.
+
+**Why missing data is treated differently.** Lambda publishes no metrics when a function does not run. For `Invocations` that silence is the problem, so it counts as breaching. For `Errors` it is normal, because dbt runs once a day: if it counted as breaching, the alarm would stay on all day and a real failure would not change its state or send an email. An `OK` email from `binance-futures-dbt-failed` means "no new errors", not that dbt was fixed.
 
 **Why quality issues are not emailed.** They used to be, one email per symbol, and a gap email arrived every day for a different symbol. Most appear to be hours Binance publishes late, which the next run's `LOOKBACK_WINDOW` re-fetch fills: in a 58-symbol sample covering December 2025 to December 2026, only 1-2 one-hour gaps per derivatives table remained in the stored data. An alert that fires every day stops being read, so quality issues are logged, and permanent gaps are found with the [coverage check](#coverage-check). To count them in CloudWatch Logs Insights (log group `/aws/lambda/binance-futures-collector`):
 
@@ -343,16 +390,18 @@ All AWS resources live in `infra/`, one file per concern. They were originally c
 
 | Resource | Name |
 | :---- | :---- |
-| Lambda functions | `binance-futures-dispatcher`, `binance-futures-collector` |
-| IAM roles | `binance-futures-dispatcher-role`, `binance-futures-collector-role` |
-| EventBridge rule | `binance-futures-collector-daily` (targets the dispatcher) |
+| Lambda functions | `binance-futures-dispatcher`, `binance-futures-collector`, `binance-futures-dbt` |
+| IAM roles | `binance-futures-dispatcher-role`, `binance-futures-collector-role`, `binance-futures-dbt-role` |
+| EventBridge rules | `binance-futures-dispatcher-daily`, `binance-futures-dbt-daily` |
+| ECR repository | `binance-futures-dbt`: immutable tags, scan on push, keeps the last 10 images (`infra/ecr.tf`) |
 | SQS queues | `binance-futures-symbols` + dead-letter queue `binance-futures-symbols-dlq` |
-| CloudWatch log groups | `/aws/lambda/binance-futures-dispatcher`, `/aws/lambda/binance-futures-collector` (30-day retention) |
-| CloudWatch alarms | `binance-futures-collector-not-running`, `binance-futures-symbols-dlq-not-empty` |
+| CloudWatch log groups | `/aws/lambda/binance-futures-dispatcher`, `/aws/lambda/binance-futures-collector`, `/aws/lambda/binance-futures-dbt` (30-day retention) |
+| CloudWatch alarms | `binance-futures-collector-not-running`, `binance-futures-symbols-dlq-not-empty`, `binance-futures-dbt-failed`, `binance-futures-dbt-not-running` |
 | SNS topic | `lambda-error-notification` |
 | Glue database | `binance_futures` (+ 7 external tables) |
 | S3 bucket | `var.s3_bucket`: versioning, public access blocked, lifecycle rules `expire-old-versions-<prefix>` (replaced versions, 30 days) and `expire-athena-results` (query results, 30 days); protected with `prevent_destroy` (`infra/s3.tf`) |
-| IAM user (dbt) | `binance-futures-dbt` + inline policy `binance-futures-dbt-access` (`infra/dbt_iam.tf`) |
+| IAM user (local dbt) | `binance-futures-dbt` (`infra/dbt_iam.tf`) |
+| Shared IAM policies | `binance-futures-lambda-logs` (all three Lambda roles), `binance-futures-dbt-access` (dbt user and dbt role) (`infra/iam.tf`) |
 | EC2 instance (optional) | `binance-futures-backfill`, only while `backfill_instance = true` (`infra/backfill_ec2.tf`) |
 
 The `binance_futures_dbt` Glue database is not in Terraform: dbt creates and replaces its views and table on every run.
@@ -379,10 +428,13 @@ Each Lambda has its own execution role (managed by Terraform, [`infra/iam.tf`](i
 
 | Role | Permissions |
 | :---- | :---- |
-| `binance-futures-collector-role` | `AWSLambdaBasicExecutionRole` (CloudWatch logs); S3 read/write on the data prefix and list on the bucket; receive, delete and read attributes on the symbols queue (needed by the SQS trigger) |
-| `binance-futures-dispatcher-role` | `AWSLambdaBasicExecutionRole`; `sqs:SendMessage` on the symbols queue (also covers batches); `sns:Publish` on the error topic, because the `OnFailure` destination publishes with the function's own role |
+| `binance-futures-collector-role` | `binance-futures-lambda-logs`; S3 read/write on the data prefix and list on the bucket; receive, delete and read attributes on the symbols queue (needed by the SQS trigger) |
+| `binance-futures-dispatcher-role` | `binance-futures-lambda-logs`; `sqs:SendMessage` on the symbols queue (also covers batches); `sns:Publish` on the error topic, because the `OnFailure` destination publishes with the function's own role |
+| `binance-futures-dbt-role` | `binance-futures-lambda-logs`; `binance-futures-dbt-access` (see [dbt access](#dbt-access)) |
 
-The collector's policies:
+`binance-futures-lambda-logs` replaces the AWS managed `AWSLambdaBasicExecutionRole`, which allows writing to every log group in the account. This one allows only the three log groups of this pipeline.
+
+The collector's own policies:
 
 ```json
 [
@@ -406,9 +458,9 @@ The collector's policies:
 
 `s3:ListBucket` matters: without it, S3 returns `AccessDenied` instead of `NoSuchKey` for a missing watermark, and first-run detection would fail.
 
-### dbt user
+### dbt access
 
-dbt runs as the IAM user `binance-futures-dbt` instead of an admin identity, with an inline least-privilege policy ([`infra/dbt_iam.tf`](infra/dbt_iam.tf)). Raw data is read-only for it; it can only write to its own Glue database and S3 prefixes:
+dbt never runs as an admin. It runs as the IAM user `binance-futures-dbt` on a local machine and as the role `binance-futures-dbt-role` in Lambda. Both use the same managed least-privilege policy, `binance-futures-dbt-access` ([`infra/iam.tf`](infra/iam.tf)). Raw data is read-only for it; it can only write to its own Glue database and S3 prefixes:
 
 | Statement | Actions | Resources |
 | :---- | :---- | :---- |
@@ -425,9 +477,9 @@ Things that are easy to get wrong:
 - **The raw S3 read is needed** even though the tables are in Glue: Glue holds only metadata, and Athena reads the Parquet files with the caller's own permissions.
 - **`glue:GetTableVersions`** is called by dbt-athena after replacing a view, to clean up old table versions. It is scoped to `binance_futures_dbt` only.
 
-Checked with `aws iam simulate-principal-policy` (run as an admin, since the dbt user cannot call IAM): Glue create/update/delete on raw tables and S3 writes under `binance-futures/` are denied; the same actions on `binance_futures_dbt` and `dbt/` are allowed. `dbt build` passes as this user.
+Checked with `aws iam simulate-principal-policy` (run as an admin, since the dbt user cannot call IAM): Glue create/update/delete on raw tables and S3 writes under `binance-futures/` are denied; the same actions on `binance_futures_dbt` and `dbt/` are allowed. `dbt build` passes as this user and in the Lambda.
 
-Access keys are long-lived; IAM Identity Center (SSO) or an assumed role with temporary credentials would be the next step.
+The Lambda role uses temporary credentials. The user's access key is long-lived; IAM Identity Center (SSO) or an assumed role with temporary credentials would be the next step.
 
 ---
 
@@ -451,7 +503,7 @@ No dependencies are bundled in the deployment package — they come from Lambda 
 | `pandas`, `pyarrow` | AWS-managed layer (`AWSSDKPandas-Python314`) |
 | `boto3` | Pre-installed in the Lambda runtime |
 
-Because the layers carry the heavy libraries, the function package itself is only a few KB, so a container image isn't needed.
+Because the layers carry the heavy libraries, the dispatcher and collector package is only a few KB, so they do not need a container image. dbt does: see [Daily run in Lambda](#daily-run-in-lambda).
 
 ---
 
@@ -462,21 +514,22 @@ Because the layers carry the heavy libraries, the function package itself is onl
 | Setting | Dispatcher | Collector |
 | :---- | :---- | :---- |
 | Handler | `lambda_dispatcher.lambda_handler` | `lambda_collector.lambda_handler` |
-| Trigger | EventBridge, daily 01:00 UTC | SQS, batch size 1, maximum concurrency 10 |
+| Trigger | EventBridge, daily 00:05 UTC | SQS, batch size 1, maximum concurrency 10 |
 | Memory | 256 MB | 512 MB |
 | Timeout | 60 s | 600 s |
 | Retries | 2 async retries, then `OnFailure` → SNS | 3 attempts; the message stays hidden for 3600 s (6 × the timeout) between them, then moves to the dead-letter queue (kept 14 days) |
 | Runtime / architecture | Python 3.14, x86_64 | Python 3.14, x86_64 |
 
-Both functions are built from the same zip. Messages wait at most 1 day in the main queue.
+Both functions are built from the same zip. Messages wait at most 1 day in the main queue. The third function, `binance-futures-dbt`, runs a container image with 1024 MB and a 900 s timeout.
 
-**Why parallel workers are safe.** Each upsert reads a Parquet file, merges new rows, and writes it back, so two writers on the same file at once would lose one side's rows. Every file belongs to one symbol and each symbol gets one message per run, so two collector invocations never write the same file; a retry can't overlap the attempt before it, because the message stays hidden for longer than the timeout. The concurrency limit of 10 is there for Binance's request-weight limit (every request logs the used weight as a `[weight]` line). The one exception is `scripts/backfill_derivatives.py`, which writes the same derivatives files and can run across 01:00 UTC. A clash needs both to write the same file within seconds, so it is unlikely: lost collector rows are re-fetched on the next run (`LOOKBACK_WINDOW`), and lost archive rows can be found with the coverage check.
+**Why parallel workers are safe.** Each upsert reads a Parquet file, merges new rows, and writes it back, so two writers on the same file at once would lose one side's rows. Every file belongs to one symbol and each symbol gets one message per run, so two collector invocations never write the same file; a retry can't overlap the attempt before it, because the message stays hidden for longer than the timeout. The concurrency limit of 10 is there for Binance's request-weight limit (every request logs the used weight as a `[weight]` line). The one exception is `scripts/backfill_derivatives.py`, which writes the same derivatives files and can run across 00:05 UTC. A clash needs both to write the same file within seconds, so it is unlikely: lost collector rows are re-fetched on the next run (`LOOKBACK_WINDOW`), and lost archive rows can be found with the coverage check.
 
 ### Schedule
 
 | Setting | Value | Reason |
 | :---- | :---- | :---- |
-| Schedule | `cron(0 1 * * ? *)` — daily 01:00 UTC | ~24 new hourly rows/day; watermark guarantees no gaps regardless of cadence |
+| Collector schedule | `cron(5 0 * * ? *)` — daily 00:05 UTC | ~24 new hourly rows/day; watermark guarantees no gaps regardless of cadence |
+| dbt schedule | `cron(20 0 * * ? *)` — daily 00:20 UTC | The collector normally finishes within a few minutes; see [Daily run in Lambda](#daily-run-in-lambda) |
 | `PERIOD` | `1h` | 1-hour candles / derivatives aggregation |
 | Derivatives history | ~30 days | Binance only exposes recent derivatives data |
 
@@ -484,12 +537,12 @@ Because incremental fetching is watermark-driven, the pipeline self-heals after 
 
 ### Adding symbols
 
-1. **Collection is automatic.** The dispatcher reads the symbol list from Binance on every run, so a newly listed USDT perpetual is collected from the next 01:00 UTC run. Its first run fetches klines, index price and funding since listing, and the last ~30 days of derivatives.
+1. **Collection is automatic.** The dispatcher reads the symbol list from Binance on every run, so a newly listed USDT perpetual is collected from the next 00:05 UTC run. Its first run fetches klines, index price and funding since listing, and the last ~30 days of derivatives.
 2. **Make it visible in Athena.** Run `python scripts/list_symbols.py` (rewrites `infra/symbols.json` from S3), then `terraform plan` and `terraform apply` from `infra/`: only the 7 tables' `projection.symbol.values` should change. Until then the data is collected but not queryable. There is no need to do this for each listing; refreshing before the data is next used is enough.
 3. **Optionally backfill older derivatives**, for example `python scripts/backfill_derivatives.py --symbols NEWUSDT`. A live symbol needs its first collector run before this.
 4. **Delisted symbols** are collected once by invoking the dispatcher with `{"statuses": ["SETTLING"]}`, then backfilled with the script like any other.
 
-The dbt models don't filter on symbols, so they pick up the new symbol without a change or a re-run.
+The dbt models don't filter on symbols, so once the symbol is visible in Athena, the next dbt run adds it to `features_matrix` without a code change.
 
 ---
 
@@ -549,6 +602,8 @@ binance-futures-data-collector/
 ├── binance_futures_dbt/
 │   ├── dbt_project.yml · profiles.yml · packages.yml
 │   ├── requirements.txt                  # pinned dbt-core + dbt-athena
+│   ├── Dockerfile · .dockerignore        # container image for the dbt Lambda
+│   ├── dbt_handler.py                    # Lambda entry point: runs dbt build, raises on failure
 │   ├── analyses/coverage.sql             # per-symbol coverage check, run by hand
 │   └── models/
 │       ├── _sources_binance_futures.yml  # the 7 Glue tables as dbt sources
@@ -561,7 +616,8 @@ binance-futures-data-collector/
 │   ├── symbols.json             # symbol list for Athena's partition projection
 │   ├── s3.tf                    # data bucket: versioning, public access block, lifecycle rule
 │   ├── backfill_ec2.tf          # optional EC2 instance for the derivatives backfill
-│   ├── dbt_iam.tf               # least-privilege IAM user for dbt
+│   ├── dbt_iam.tf               # IAM user for running dbt locally
+│   ├── ecr.tf                   # image repository for the dbt Lambda
 │   └── terraform.tfvars.example
 ├── README.md
 ├── requirements.txt
