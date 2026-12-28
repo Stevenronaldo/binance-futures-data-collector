@@ -63,4 +63,8 @@ variable "lambda_layers" {
   ]
 }
 
-
+variable "dbt_image_tag" {
+  description = "Tag of the dbt image in ECR"
+  type        = string
+  default     = "2ad03b9"
+}

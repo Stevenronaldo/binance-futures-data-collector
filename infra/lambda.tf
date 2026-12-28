@@ -88,3 +88,25 @@ resource "aws_lambda_function" "collector" {
     mode = "PassThrough"
   }
 }
+
+resource "aws_lambda_function" "dbt" {
+  function_name = "binance-futures-dbt"
+  package_type  = "Image"
+  image_uri     = "${aws_ecr_repository.binance_futures_dbt.repository_url}:${var.dbt_image_tag}"
+  architectures = ["x86_64"]
+  role          = aws_iam_role.binance-futures-dbt-role.arn
+  memory_size   = 1024
+  timeout       = 900
+
+  environment {
+    variables = {
+      DBT_REGION    = var.aws_region
+      DBT_S3_BUCKET = var.s3_bucket
+    }
+  }
+
+  logging_config {
+    log_format = "Text"
+    log_group  = aws_cloudwatch_log_group.lambda_logs["/aws/lambda/binance-futures-dbt"].name
+  }
+}
