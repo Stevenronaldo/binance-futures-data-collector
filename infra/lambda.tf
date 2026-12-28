@@ -12,7 +12,7 @@ resource "aws_lambda_permission" "allow_eventbridge" {
 resource "aws_lambda_function_event_invoke_config" "dispatcher" {
   function_name          = aws_lambda_function.dispatcher.function_name
   maximum_retry_attempts = 2
-  depends_on             = [aws_iam_role_policy_attachment.dispatcher_sns_destination]
+  depends_on             = [aws_iam_role_policy.dispatcher_sns_destination]
   destination_config {
     on_failure {
       destination = aws_sns_topic.lambda_error_notification.arn
@@ -39,7 +39,7 @@ resource "aws_lambda_function" "dispatcher" {
   }
   logging_config {
     log_format = "Text"
-    log_group  = aws_cloudwatch_log_group.lambda_dispatcher.name
+    log_group  = aws_cloudwatch_log_group.lambda_logs["/aws/lambda/binance-futures-dispatcher"].name
   }
 }
 
@@ -82,7 +82,7 @@ resource "aws_lambda_function" "collector" {
   }
   logging_config {
     log_format = "Text"
-    log_group  = aws_cloudwatch_log_group.lambda_collector.name
+    log_group  = aws_cloudwatch_log_group.lambda_logs["/aws/lambda/binance-futures-collector"].name
   }
   tracing_config {
     mode = "PassThrough"

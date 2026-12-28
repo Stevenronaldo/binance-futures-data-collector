@@ -1,10 +1,11 @@
-resource "aws_cloudwatch_log_group" "lambda_collector" {
-  name              = "/aws/lambda/binance-futures-collector"
-  retention_in_days = 30
-}
+resource "aws_cloudwatch_log_group" "lambda_logs" {
+  for_each = toset([
+    "/aws/lambda/binance-futures-collector",
+    "/aws/lambda/binance-futures-dispatcher",
+    "/aws/lambda/binance-futures-dbt"
+  ])
 
-resource "aws_cloudwatch_log_group" "lambda_dispatcher" {
-  name              = "/aws/lambda/binance-futures-dispatcher"
+  name              = each.value
   retention_in_days = 30
 }
 
