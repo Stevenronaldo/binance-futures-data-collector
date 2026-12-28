@@ -1,9 +1,9 @@
 # ─── Dispatcher: EventBridge (daily) -> dispatcher -> one SQS message per symbol ───
-resource "aws_lambda_permission" "allow_eventbridge" {
+resource "aws_lambda_permission" "allow_eventbridge_dispatcher" {
   action        = "lambda:InvokeFunction"
   function_name = aws_lambda_function.dispatcher.function_name
   principal     = "events.amazonaws.com"
-  source_arn    = aws_cloudwatch_event_rule.daily.arn
+  source_arn    = aws_cloudwatch_event_rule.dispatcher_daily.arn
   statement_id  = "AllowExecutionFromEventBridge"
 }
 
@@ -87,6 +87,15 @@ resource "aws_lambda_function" "collector" {
   tracing_config {
     mode = "PassThrough"
   }
+}
+
+# ─── DBT: EventBridge (daily) -> lambda_dbt -> run container -> run athena ───
+resource "aws_lambda_permission" "allow_eventbridge_dbt" {
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.dbt.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.dbt_daily.arn
+  statement_id  = "AllowExecutionFromEventBridge"
 }
 
 resource "aws_lambda_function" "dbt" {
