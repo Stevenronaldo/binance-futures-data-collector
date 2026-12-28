@@ -9,6 +9,13 @@ import time
 from collections import Counter
 from datetime import datetime, timezone
 
+import threading
+from multiprocessing.context import BaseContext
+# Lambda has no /dev/shm, so multiprocessing locks crash. dbt only uses threads,
+# so normal thread locks are enough. This must run before dbt is imported.
+BaseContext.Lock = lambda self: threading.Lock()
+BaseContext.RLock = lambda self: threading.RLock()
+
 from dbt.cli.main import dbtRunner, dbtRunnerResult
 
 DBT_ARGS = ["build", "--target", "ci", "--project-dir", "/var/task"]
