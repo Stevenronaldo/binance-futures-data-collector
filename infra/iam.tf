@@ -222,13 +222,3 @@ resource "aws_iam_role_policy_attachment" "dbt_role" {
   role       = aws_iam_role.binance-futures-dbt-role.name
   policy_arn = aws_iam_policy.dbt_access.arn
 }
-
-moved {
-  from = aws_cloudwatch_log_group.lambda_collector
-  to   = aws_cloudwatch_log_group.lambda_logs["/aws/lambda/binance-futures-collector"]
-}
-
-moved {
-  from = aws_cloudwatch_log_group.lambda_dispatcher
-  to   = aws_cloudwatch_log_group.lambda_logs["/aws/lambda/binance-futures-dispatcher"]
-}
