@@ -28,6 +28,6 @@ resource "aws_cloudwatch_event_rule" "dbt_daily" {
   force_destroy       = false
   name                = "binance-futures-dbt-daily"
   schedule_expression = "cron(20 0 * * ? *)"
-  state               = "ENABLED"
+  state               = "DISABLED"
   tags                = {}
 }
