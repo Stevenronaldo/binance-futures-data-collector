@@ -1,8 +1,3 @@
-locals {
-  config  = jsondecode(file("${path.module}/symbols.json"))
-  symbols = local.config.symbols
-}
-
 resource "aws_glue_catalog_database" "binance_futures" {
   name = "binance_futures"
 }
@@ -14,22 +9,16 @@ resource "aws_glue_catalog_table" "funding_rate" {
   owner         = "hadoop"
 
   partition_keys {
-    name = "symbol"
-    type = "string"
-  }
-  partition_keys {
     name = "year"
     type = "int"
   }
 
   parameters = {
-    EXTERNAL                   = "TRUE"
-    "projection.enabled"       = "true"
-    "projection.symbol.type"   = "enum"
-    "projection.symbol.values" = join(",", local.symbols)
-    "projection.year.type"     = "date"
-    "projection.year.format"   = "yyyy"
-    "projection.year.range"    = "2019,NOW"
+    EXTERNAL                 = "TRUE"
+    "projection.enabled"     = "true"
+    "projection.year.type"   = "date"
+    "projection.year.format" = "yyyy"
+    "projection.year.range"  = "2019,NOW"
   }
 
   storage_descriptor {
@@ -43,7 +32,10 @@ resource "aws_glue_catalog_table" "funding_rate" {
         "serialization.format" = "1"
       }
     }
-
+    columns {
+      name = "symbol"
+      type = "string"
+    }
     columns {
       name = "fundingtime"
       type = "bigint"
@@ -70,22 +62,16 @@ resource "aws_glue_catalog_table" "global_ls_account_ratio" {
   owner         = "hadoop"
 
   partition_keys {
-    name = "symbol"
-    type = "string"
-  }
-  partition_keys {
     name = "year"
     type = "int"
   }
 
   parameters = {
-    EXTERNAL                   = "TRUE"
-    "projection.enabled"       = "true"
-    "projection.symbol.type"   = "enum"
-    "projection.symbol.values" = join(",", local.symbols)
-    "projection.year.type"     = "date"
-    "projection.year.format"   = "yyyy"
-    "projection.year.range"    = "2019,NOW"
+    EXTERNAL                 = "TRUE"
+    "projection.enabled"     = "true"
+    "projection.year.type"   = "date"
+    "projection.year.format" = "yyyy"
+    "projection.year.range"  = "2019,NOW"
   }
 
   storage_descriptor {
@@ -100,6 +86,10 @@ resource "aws_glue_catalog_table" "global_ls_account_ratio" {
       }
     }
 
+    columns {
+      name = "symbol"
+      type = "string"
+    }
     columns {
       name = "longaccount"
       type = "double"
@@ -126,22 +116,16 @@ resource "aws_glue_catalog_table" "index_price_klines" {
   owner         = "hadoop"
 
   partition_keys {
-    name = "symbol"
-    type = "string"
-  }
-  partition_keys {
     name = "year"
     type = "int"
   }
 
   parameters = {
-    EXTERNAL                   = "TRUE"
-    "projection.enabled"       = "true"
-    "projection.symbol.type"   = "enum"
-    "projection.symbol.values" = join(",", local.symbols)
-    "projection.year.type"     = "date"
-    "projection.year.format"   = "yyyy"
-    "projection.year.range"    = "2019,NOW"
+    EXTERNAL                 = "TRUE"
+    "projection.enabled"     = "true"
+    "projection.year.type"   = "date"
+    "projection.year.format" = "yyyy"
+    "projection.year.range"  = "2019,NOW"
   }
 
   storage_descriptor {
@@ -156,6 +140,10 @@ resource "aws_glue_catalog_table" "index_price_klines" {
       }
     }
 
+    columns {
+      name = "symbol"
+      type = "string"
+    }
     columns {
       name = "open_time"
       type = "bigint"
@@ -190,22 +178,16 @@ resource "aws_glue_catalog_table" "klines" {
   owner         = "hadoop"
 
   partition_keys {
-    name = "symbol"
-    type = "string"
-  }
-  partition_keys {
     name = "year"
     type = "int"
   }
 
   parameters = {
-    EXTERNAL                   = "TRUE"
-    "projection.enabled"       = "true"
-    "projection.symbol.type"   = "enum"
-    "projection.symbol.values" = join(",", local.symbols)
-    "projection.year.type"     = "date"
-    "projection.year.format"   = "yyyy"
-    "projection.year.range"    = "2019,NOW"
+    EXTERNAL                 = "TRUE"
+    "projection.enabled"     = "true"
+    "projection.year.type"   = "date"
+    "projection.year.format" = "yyyy"
+    "projection.year.range"  = "2019,NOW"
   }
 
   storage_descriptor {
@@ -220,6 +202,10 @@ resource "aws_glue_catalog_table" "klines" {
       }
     }
 
+    columns {
+      name = "symbol"
+      type = "string"
+    }
     columns {
       name = "open_time"
       type = "bigint"
@@ -274,22 +260,16 @@ resource "aws_glue_catalog_table" "open_interest" {
   owner         = "hadoop"
 
   partition_keys {
-    name = "symbol"
-    type = "string"
-  }
-  partition_keys {
     name = "year"
     type = "int"
   }
 
   parameters = {
-    EXTERNAL                   = "TRUE"
-    "projection.enabled"       = "true"
-    "projection.symbol.type"   = "enum"
-    "projection.symbol.values" = join(",", local.symbols)
-    "projection.year.type"     = "date"
-    "projection.year.format"   = "yyyy"
-    "projection.year.range"    = "2019,NOW"
+    EXTERNAL                 = "TRUE"
+    "projection.enabled"     = "true"
+    "projection.year.type"   = "date"
+    "projection.year.format" = "yyyy"
+    "projection.year.range"  = "2019,NOW"
   }
 
   storage_descriptor {
@@ -304,6 +284,10 @@ resource "aws_glue_catalog_table" "open_interest" {
       }
     }
 
+    columns {
+      name = "symbol"
+      type = "string"
+    }
     columns {
       name = "sumopeninterest"
       type = "double"
@@ -330,22 +314,16 @@ resource "aws_glue_catalog_table" "top_ls_account_ratio" {
   owner         = "hadoop"
 
   partition_keys {
-    name = "symbol"
-    type = "string"
-  }
-  partition_keys {
     name = "year"
     type = "int"
   }
 
   parameters = {
-    EXTERNAL                   = "TRUE"
-    "projection.enabled"       = "true"
-    "projection.symbol.type"   = "enum"
-    "projection.symbol.values" = join(",", local.symbols)
-    "projection.year.type"     = "date"
-    "projection.year.format"   = "yyyy"
-    "projection.year.range"    = "2019,NOW"
+    EXTERNAL                 = "TRUE"
+    "projection.enabled"     = "true"
+    "projection.year.type"   = "date"
+    "projection.year.format" = "yyyy"
+    "projection.year.range"  = "2019,NOW"
   }
 
   storage_descriptor {
@@ -360,6 +338,10 @@ resource "aws_glue_catalog_table" "top_ls_account_ratio" {
       }
     }
 
+    columns {
+      name = "symbol"
+      type = "string"
+    }
     columns {
       name = "longaccount"
       type = "double"
@@ -386,22 +368,16 @@ resource "aws_glue_catalog_table" "top_ls_position_ratio" {
   owner         = "hadoop"
 
   partition_keys {
-    name = "symbol"
-    type = "string"
-  }
-  partition_keys {
     name = "year"
     type = "int"
   }
 
   parameters = {
-    EXTERNAL                   = "TRUE"
-    "projection.enabled"       = "true"
-    "projection.symbol.type"   = "enum"
-    "projection.symbol.values" = join(",", local.symbols)
-    "projection.year.type"     = "date"
-    "projection.year.format"   = "yyyy"
-    "projection.year.range"    = "2019,NOW"
+    EXTERNAL                 = "TRUE"
+    "projection.enabled"     = "true"
+    "projection.year.type"   = "date"
+    "projection.year.format" = "yyyy"
+    "projection.year.range"  = "2019,NOW"
   }
 
   storage_descriptor {
@@ -416,6 +392,10 @@ resource "aws_glue_catalog_table" "top_ls_position_ratio" {
       }
     }
 
+    columns {
+      name = "symbol"
+      type = "string"
+    }
     columns {
       name = "longaccount"
       type = "double"
