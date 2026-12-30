@@ -57,3 +57,35 @@ def test_missing_status_raises(fake_fetch_process):
     with pytest.raises(KeyError):
         c.lambda_handler(sqs_event({"symbol": "BTCUSDT", "skip_derivatives": False}), FakeContext())
     assert fake_fetch_process == []
+
+
+HOUR_MS = 3_600_000
+JAN_2026_MS = 1_767_225_600_000  # 2026-01-01 00:00 UTC
+FAR_FUTURE_MS = 4_102_444_800_000  # 2100-01-01 00:00 UTC
+KLINE_ENDPOINTS = [ep for ep in c.ENDPOINTS if ep["fetcher"] == "fetch_kline_like"]
+
+
+def kline(open_time):
+    """One fake candle as Binance sends it: 12 values and no coin name."""
+    close_time = open_time + HOUR_MS - 1
+    return [open_time, "1.5", "2.0", "1.0", "1.7", "10", close_time, "17", 5, "4", "6", "0"]
+
+
+@pytest.mark.parametrize("ep", KLINE_ENDPOINTS, ids=lambda ep: ep["name"])
+def test_fetch_kline_like_adds_symbol_to_every_row(monkeypatch, ep):
+    rows = [kline(JAN_2026_MS), kline(JAN_2026_MS + HOUR_MS)]
+    monkeypatch.setattr(c, "get_json", lambda session, url, params: rows)
+
+    df = c.fetch_kline_like(None, ep["url"], "BTCUSDT", period="1h")
+
+    assert df["symbol"].tolist() == ["BTCUSDT", "BTCUSDT"]
+    assert set(df.columns) == set(ep["schema"])
+
+
+def test_fetch_kline_like_drops_unfinished_candle(monkeypatch):
+    rows = [kline(JAN_2026_MS), kline(FAR_FUTURE_MS)]
+    monkeypatch.setattr(c, "get_json", lambda session, url, params: rows)
+
+    df = c.fetch_kline_like(None, KLINE_ENDPOINTS[0]["url"], "BTCUSDT", period="1h")
+
+    assert df["open_time"].tolist() == [JAN_2026_MS]
