@@ -216,6 +216,7 @@ def fetch_kline_like(session, url, symbol, period=None, startTime=None, limit=15
 
     if record:
         df = pd.DataFrame(record, columns=columns_name)
+        df['symbol'] = symbol
         df = df.drop(columns=['ignore'])
         now_ms = int(time.time() * 1000)
         df = df[df['close_time'] <= now_ms].copy()
@@ -308,7 +309,7 @@ def fetch_process(session, url, symbol, fetch_func, time_field, period, schema, 
         total = 0
         for year, group in df.groupby("_year"):
             df_group = group.drop(columns=["_year"])
-            file_key = f"{S3_PREFIX}/endpoint={endpoint}/symbol={symbol}/year={year}/data.parquet"
+            file_key = f"{S3_PREFIX}/endpoint={endpoint}/year={year}/{symbol}.parquet"
             total += upsert_to_s3(s3, S3_BUCKET, file_key, df_group, time_field)
             print(f"[{symbol}-{endpoint}-{year}] wrote {len(df_group)} new rows -> {total} total")
 

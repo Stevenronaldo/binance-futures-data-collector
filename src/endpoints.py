@@ -11,6 +11,7 @@
 # are null for those rows in S3.
 
 KLINES_SCHEMA = {
+    "symbol":      ("string",  False),
     "open_time":       ("int64",   False),
     "open":            ("float64", False),
     "high":            ("float64", False),
@@ -25,6 +26,7 @@ KLINES_SCHEMA = {
 }
 
 INDEX_PRICE_KLINES_SCHEMA = {
+    "symbol":      ("string",  False),
     "open_time":  ("int64",   False),
     "open":       ("float64", False),
     "high":       ("float64", False),
