@@ -31,7 +31,7 @@ HOUR_MS = 3_600_000
 # {symbol: last month to load, or None for every month in the archive}
 # ANT, MDT and NU: Binance reused these names in 2026, so stop before the second life.
 # Relisted coins (ICPUSDT, LITUSDT, ...) are left out on purpose: their old rows would land in the
-# same symbol= folder as the new ones, and for a reused name that mixes two different assets.
+# same file as the new ones, and for a reused name that mixes two different assets.
 DEAD_COINS = {
     "1000BTTCUSDT": None, "AERGOUSDT": None, "AKROUSDT": None, "ANCUSDT": None,
     "ANTUSDT": "2024-05", "AUDIOUSDT": None, "BDXNUSDT": None, "BTCSTUSDT": None,
@@ -143,7 +143,7 @@ def fetch_history(session, dataset, symbol, period):
         frames.append(df)
         time.sleep(0.1)
     df = pd.concat(frames, ignore_index=True)
-    df["symbol"] = symbol       # fundingRate stores it; to_schema drops it for klines
+    df["symbol"] = symbol
     return to_schema(df, spec["schema"], spec["time_field"]), months
 
 
@@ -152,7 +152,7 @@ def write_years(dataset, symbol, df, s3_bucket, s3_prefix):
     time_field = DATASETS[dataset]["time_field"]
     years = pd.to_datetime(df[time_field], unit="ms", utc=True).dt.year
     for year, group in df.groupby(years):
-        key = f"{s3_prefix}/endpoint={dataset}/symbol={symbol}/year={year}/data.parquet"
+        key = f"{s3_prefix}/endpoint={dataset}/year={year}/{symbol}.parquet"
         total = upsert_to_s3(s3, s3_bucket, key, group, time_field)
         print(f"{symbol} {dataset} {year}: wrote {len(group)} rows, file now {total} rows")
 

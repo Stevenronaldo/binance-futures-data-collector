@@ -68,23 +68,16 @@ def get_oldest_archive_date(symbol, session):
 
     return min(dates, default=None)
 
-def get_oldest_S3_file(endpoint, symbol, s3_bucket, s3_prefix):
-    response = s3.list_objects_v2(
-        Bucket=s3_bucket, 
-        Prefix=f"{s3_prefix}/endpoint={endpoint}/symbol={symbol}/"
-        )
-    if "Contents" in response:
-        min_year, key = None, None
-        for obj in response["Contents"]:
-            if not obj['Key'].endswith('/data.parquet'):
-                continue
-            year = obj['Key'].split('/')[-2].split('=')[-1]
-            if min_year is None or year < min_year:
-                min_year = year 
-                key = obj['Key']
-        return key
-    else:
-        return None
+def list_symbol_keys(endpoint, symbol, s3_bucket, s3_prefix):
+    """Return the S3 keys of one coin, one per year."""
+    paginator = s3.get_paginator("list_objects_v2")
+    keys = []
+    for page in paginator.paginate(Bucket=s3_bucket, Prefix=f"{s3_prefix}/endpoint={endpoint}/year="):
+        for obj in page.get("Contents", []):
+            key = obj["Key"]
+            if key.endswith(f"/{symbol}.parquet"):
+                keys.append(key)
+    return keys
 
 def download(session, url):
     """
@@ -192,8 +185,7 @@ def get_last_traded_ms(symbol, s3_bucket, s3_prefix):
     Return the open_time (ms) of the last kline in S3 with volume > 0.
     Binance keeps writing zero-volume candles after a delisting, so the last row is not the end.
     """
-    response = s3.list_objects_v2(Bucket=s3_bucket, Prefix=f"{s3_prefix}/endpoint=klines/symbol={symbol}/")
-    keys = [obj["Key"] for obj in response.get("Contents", []) if obj["Key"].endswith("/data.parquet")]
+    keys = list_symbol_keys("klines", symbol, s3_bucket, s3_prefix)
     for key in sorted(keys, reverse=True):      # newest year first
         df = read_parquet_from_s3(s3_bucket, key)
         traded = df.loc[df["volume"] > 0, "open_time"]
@@ -273,10 +265,11 @@ if __name__ == "__main__":
 
                 oldest_ts = {}
                 for endpoint in ARCHIVE_COLUMNS:
-                    key = get_oldest_S3_file(endpoint, symbol, s3_bucket, s3_prefix)
-                    if key is None:
+                    keys_list = list_symbol_keys(endpoint, symbol, s3_bucket, s3_prefix)
+                    oldest_key = min(keys_list, default = None)
+                    if oldest_key is None:
                         continue
-                    oldest_ts[endpoint] = read_parquet_from_s3(s3_bucket, key)["timestamp"].min()
+                    oldest_ts[endpoint] = read_parquet_from_s3(s3_bucket, oldest_key)["timestamp"].min()
 
                 cutoffs = get_cutoffs(symbol, status, oldest_ts, delivery_ms)
                 if cutoffs is None:
@@ -336,9 +329,10 @@ if __name__ == "__main__":
 
                     # Existing collector file: check the archive rows match its columns and types.
                     # No file (delisted symbol): the schema cast above sets the types.
-                    key = get_oldest_S3_file(endpoint, symbol, s3_bucket, s3_prefix)
-                    if key is not None:
-                        existing = read_parquet_from_s3(s3_bucket, key)
+                    keys_list = list_symbol_keys(endpoint, symbol, s3_bucket, s3_prefix)
+                    oldest_key = min(keys_list, default = None)
+                    if oldest_key is not None:
+                        existing = read_parquet_from_s3(s3_bucket, oldest_key)
                         shared = list(endpoint_df.columns)
                         assert all(c in existing.columns for c in shared), shared
                         assert (endpoint_df[shared].dtypes == existing[shared].dtypes).all(), (
@@ -351,7 +345,7 @@ if __name__ == "__main__":
                     endpoint_df["_year"] = pd.to_datetime(endpoint_df["timestamp"], unit="ms", utc=True).dt.year
                     for year, group in sorted(endpoint_df.groupby("_year"), reverse=True):
                         df_group = group.drop(columns=["_year"]).sort_values("timestamp")
-                        file_key = f"{s3_prefix}/endpoint={endpoint}/symbol={symbol}/year={year}/data.parquet"
+                        file_key = f"{s3_prefix}/endpoint={endpoint}/year={year}/{symbol}.parquet"
                         total = upsert_to_s3(s3, s3_bucket, file_key, df_group, "timestamp")
 
                         first = pd.to_datetime(df_group["timestamp"].min(), unit="ms", utc=True)
