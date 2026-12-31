@@ -8,12 +8,12 @@ All infrastructure is defined in **Terraform**, every dataset is validated again
 
 ## Overview
 
-Once a day, an EventBridge schedule starts a **dispatcher** Lambda. It lists the USDT perpetual futures from Binance's `exchangeInfo` and sends one SQS message per symbol. A **collector** Lambda handles one symbol per invocation and collects **7 datasets** for it from the Binance Futures API. Raw data lands in S3 as Parquet, partitioned by endpoint, symbol, and year, and is queried through Glue/Athena external tables. A dbt project turns those tables into a single hourly feature matrix.
+Once a day, an EventBridge schedule starts a **dispatcher** Lambda. It lists the USDT perpetual futures from Binance's `exchangeInfo` and sends one SQS message per symbol. A **collector** Lambda handles one symbol per invocation and collects **7 datasets** for it from the Binance Futures API. Raw data lands in S3 as Parquet, partitioned by endpoint and year with one file per symbol, and is queried through Glue/Athena external tables. A dbt project turns those tables into a single hourly feature matrix.
 
 The pipeline has five layers:
 
 1. **Ingestion** — EventBridge → dispatcher Lambda → SQS queue → collector Lambda (one symbol per invocation, up to 10 in parallel). Transient HTTP errors are retried inside the run; a symbol that fails is retried by SQS and, after 3 attempts, moved to a dead-letter queue.
-2. **Storage** — Hive-partitioned Parquet in S3 (`endpoint=` / `symbol=` / `year=`), loaded incrementally via watermarks and enforced against a per-endpoint schema.
+2. **Storage** — Hive-partitioned Parquet in S3 (`endpoint=` / `year=`, one file per symbol), loaded incrementally via watermarks and enforced against a per-endpoint schema.
 3. **Serving** — Glue Data Catalog external tables (partition projection) in Athena.
 4. **Transformation** — a dbt project (`binance_futures_dbt/`) with one staging view per table, a One Big Table feature matrix stored as a table, tests, and a coverage check. It runs daily in its own Lambda, from a container image.
 5. **Monitoring** — in-Lambda data quality checks logged to CloudWatch, plus alarms for a symbol that keeps failing, a failed dispatcher, a failed dbt build, and a schedule that stopped, routed to SNS email.
@@ -128,14 +128,15 @@ s3://{S3_BUCKET}/{S3_PREFIX}/
 ├── _watermark/
 │     └── {SYMBOL}-{endpoint}-period={PERIOD}.json
 └── endpoint={endpoint}/
-      └── symbol={SYMBOL}/
-            └── year={YYYY}/
-                  └── data.parquet
+      └── year={YYYY}/
+            └── {SYMBOL}.parquet
 ```
 
-Hive-style partition keys (`endpoint=`, `symbol=`, `year=`) let Athena use **partition projection** to prune down to only the symbols and years a query touches.
+Each endpoint is one table, and `year=` is its only partition key. Athena's **partition projection** works out the year folders by itself, so a filter on `year` skips the other years. The symbol is a column inside every file, because Athena does not turn a file name into a column.
 
-**Why yearly partitions?** The data is small per symbol (about 2 GB in total for ~650 symbols in December 2026). Monthly partitions would have produced thousands of ~6 KB files — the classic small-files problem, where per-file overhead dominates query time. Yearly partitions keep files a reasonable size while still letting time-bounded queries skip old years.
+**Why yearly partitions?** The data is small per symbol (about 3.3 GB in 15,350 files for ~690 symbols in December 2026). Monthly partitions would have produced thousands of ~6 KB files — the classic small-files problem, where per-file overhead dominates query time. Yearly partitions keep files a reasonable size while still letting time-bounded queries skip old years.
+
+**Why is `symbol` not a partition?** It was until December 2026 (`symbol=X/year=Y/data.parquet`). With partition projection, Athena sent list requests for every possible symbol and year, 687 × 8 = 5,496 folders per table scan, even for folders that did not exist. One `dbt build` caused about 185,000 S3 list requests ($0.92), and every new symbol had to be added to the tables by hand. Now a table scan lists 8 folders, and the daily build went from about 180 to 60 seconds. `features_matrix` was compared before and after the change: same rows and same checksums for all 687 symbols.
 
 **Old versions.** The bucket has versioning enabled, and the collector rewrites each live symbol's current-year files every day. A lifecycle rule on the prefix ([`infra/s3.tf`](infra/s3.tf)) deletes replaced versions after 30 days, so a bad write can still be undone for a month. The lifecycle resource replaces the bucket's whole lifecycle configuration, so any other rule for the bucket must go in the same file.
 
@@ -162,8 +163,8 @@ Every endpoint's columns, types, and nullability are declared in [`src/endpoints
 
 | Endpoint | Columns |
 | :---- | :---- |
-| `klines` | `open_time` · `open` · `high` · `low` · `close` · `volume` · `close_time` · `quote_volume` · `num_trades` · `taker_buy_base` · `taker_buy_quote` |
-| `indexPriceKlines` | `open_time` · `open` · `high` · `low` · `close` · `close_time` |
+| `klines` | `symbol` · `open_time` · `open` · `high` · `low` · `close` · `volume` · `close_time` · `quote_volume` · `num_trades` · `taker_buy_base` · `taker_buy_quote` |
+| `indexPriceKlines` | `symbol` · `open_time` · `open` · `high` · `low` · `close` · `close_time` |
 | `fundingRate` | `symbol` · `fundingTime` · `fundingRate` · `markPrice`† · `rateType`† |
 | `openInterestHist` | `symbol` · `sumOpenInterest` · `sumOpenInterestValue` · `CMCCirculatingSupply`† · `timestamp` |
 | `globalLongShortAccountRatio`, `topLongShortAccountRatio`, `topLongShortPositionRatio` | `symbol` · `longAccount` · `longShortRatio` · `shortAccount` · `timestamp` |
@@ -173,6 +174,7 @@ Every endpoint's columns, types, and nullability are declared in [`src/endpoints
 - Time fields are `int64`, prices/ratios `float64`, `symbol` and `rateType` strings.
 - For `topLongShortPositionRatio`, `longAccount` and `shortAccount` represent position share rather than account share.
 - Derivatives rows filled from the archive (see [Scripts](#scripts)) only carry `symbol`, `timestamp`, and the ratio / open interest columns; the remaining columns are null for those rows, and some archive ratios are empty.
+- Binance does not send the symbol in its kline responses, so the collector adds it to `klines` and `indexPriceKlines`.
 - All timestamp/time fields are Unix epoch **milliseconds (UTC)**, stored exactly as Binance returns them (tz-naive Parquet for Athena compatibility).
 
 ---
@@ -183,12 +185,10 @@ The raw Parquet files are exposed as a queryable serving layer in the `binance_f
 
 ### External Tables
 
-Seven external tables (one per endpoint) sit over the S3 data, each using **partition projection** on two keys — partitions are computed at query time with zero maintenance (no crawlers, no `MSCK REPAIR`, no manual `ADD PARTITION`):
+Seven external tables (one per endpoint) sit over the S3 data, each using **partition projection** on `year` — partitions are computed at query time with zero maintenance (no crawlers, no `MSCK REPAIR`, no manual `ADD PARTITION`):
 
-- `symbol` — `enum` projection. The values come from [`infra/symbols.json`](infra/symbols.json), which [`scripts/list_symbols.py`](scripts/list_symbols.py) writes from the `symbol=` folders under `endpoint=klines/` in S3. A symbol missing from that list is invisible to Athena even when its files exist (see [Adding symbols](#adding-symbols)). Non-ASCII symbols such as `币安人生USDT` work.
 - `year` — `int` column with `date` projection, format `yyyy`, range `2019,NOW`, so new years appear automatically. Filter it as a number: `WHERE year = 2025` (no quotes).
-
-Partition pruning has been verified: for BTCUSDT klines, `WHERE year = 2025` scans 14% of the data, exactly that year's share of the rows.
+- `symbol` — a normal column, not a partition key. A new symbol is queryable as soon as its first file is written. A filter on `symbol` alone does not skip any folder, so add a filter on `year` when you don't need the full history.
 
 The tables are defined only in [`infra/athena.tf`](infra/athena.tf). To see the SQL of a deployed table, run in Athena:
 
@@ -200,21 +200,20 @@ Equivalent DDL, for reference (funding rate):
 
 ```sql
 CREATE EXTERNAL TABLE funding_rate (
+    symbol      STRING,
     fundingtime BIGINT,
     fundingrate DOUBLE,
     markprice   DOUBLE,
     ratetype    STRING
 )
-PARTITIONED BY (symbol STRING, year INT)
+PARTITIONED BY (year INT)
 STORED AS PARQUET
 LOCATION 's3://<your-bucket>/binance-futures/endpoint=fundingRate'
 TBLPROPERTIES (
-    'projection.enabled'       = 'true',
-    'projection.symbol.type'   = 'enum',
-    'projection.symbol.values' = 'BTCUSDT,ETHUSDT,...',
-    'projection.year.type'     = 'date',
-    'projection.year.format'   = 'yyyy',
-    'projection.year.range'    = '2019,NOW'
+    'projection.enabled'     = 'true',
+    'projection.year.type'   = 'date',
+    'projection.year.format' = 'yyyy',
+    'projection.year.range'  = '2019,NOW'
 );
 ```
 
@@ -244,7 +243,7 @@ Transformations:
 
 Every other table is **LEFT-joined** onto klines, so the matrix keeps the full kline history since 2019 (or the symbol's listing), and rows from other tables after a symbol's last trade drop out too. Hours with no derivatives or index row have nulls in those columns instead of being dropped, so gaps stay visible. Archive-backfilled hours can also have null long/short ratios. Filter explicitly when building features, for example `WHERE sumopeninterest IS NOT NULL`.
 
-`features_matrix` is stored as a table, not a view. As a view, every query repeated the seven-table join over about 38,000 possible `symbol`/`year` partitions (687 symbols × 8 years × 7 tables), and S3 throttled the dbt tests that ran at the same time (`HIVE_S3_THROTTLING`). As a table, the join runs once per build and queries read the stored result.
+`features_matrix` is stored as a table, not a view. As a view, every query repeated the seven-table join. With the earlier `symbol`/`year` partitions that was about 38,000 possible folders per query, and S3 throttled the dbt tests that ran at the same time (`HIVE_S3_THROTTLING`). As a table, the join runs once per build and queries read the stored result.
 
 Two consequences:
 
@@ -416,7 +415,7 @@ terraform plan
 terraform apply
 ```
 
-`terraform.tfvars` is gitignored so the bucket name and email address stay out of the repo. The Athena symbol list, [`infra/symbols.json`](infra/symbols.json), is tracked: it holds only public symbol names, and Terraform fails without it.
+`terraform.tfvars` is gitignored so the bucket name and email address stay out of the repo.
 
 The deployment zip is built by Terraform from `src/lambda_collector.py`, `src/lambda_dispatcher.py`, `src/endpoints.py`, and `src/utils.py` (`infra/data.tf`). A new file in `src/` must be added there too, or the Lambda fails on import.
 
@@ -538,11 +537,11 @@ Because incremental fetching is watermark-driven, the pipeline self-heals after 
 ### Adding symbols
 
 1. **Collection is automatic.** The dispatcher reads the symbol list from Binance on every run, so a newly listed USDT perpetual is collected from the next 00:05 UTC run. Its first run fetches klines, index price and funding since listing, and the last ~30 days of derivatives.
-2. **Make it visible in Athena.** Run `python scripts/list_symbols.py` (rewrites `infra/symbols.json` from S3), then `terraform plan` and `terraform apply` from `infra/`: only the 7 tables' `projection.symbol.values` should change. Until then the data is collected but not queryable. There is no need to do this for each listing; refreshing before the data is next used is enough.
+2. **Athena needs no change.** The new symbol's files land in the existing `year=` folders, so it is queryable right after its first run.
 3. **Optionally backfill older derivatives**, for example `python scripts/backfill_derivatives.py --symbols NEWUSDT`. A live symbol needs its first collector run before this.
 4. **Delisted symbols** are collected once by invoking the dispatcher with `{"statuses": ["SETTLING"]}`, then backfilled with the script like any other.
 
-The dbt models don't filter on symbols, so once the symbol is visible in Athena, the next dbt run adds it to `features_matrix` without a code change.
+The dbt models don't filter on symbols, so the next dbt run adds it to `features_matrix` without a code change.
 
 ---
 
@@ -550,11 +549,9 @@ The dbt models don't filter on symbols, so once the symbol is visible in Athena,
 
 One-off tools run by hand (not part of the Lambdas). They read the bucket, prefix, and period from the deployed collector Lambda's configuration, so no bucket name is stored in the repo.
 
-- **`scripts/list_symbols.py`** — lists the `symbol=` folders under `endpoint=klines/` in S3 and writes them, sorted, to `infra/symbols.json` for Athena's partition projection. Raises if it finds no symbols, so a wrong prefix can't hide every table behind an empty list.
 - **`scripts/backfill_derivatives.py`** — fills derivatives history older than what the API serves, from the Binance public data archive (`data.binance.vision`, daily `metrics` files). Symbols come from `fetch_symbols` (`TRADING` and `SETTLING`), the same universe the dispatcher uses; `--symbols A,B` runs only those. For a live symbol it fills everything before the oldest row already in S3, and skips a live symbol with no S3 files yet (run the collector first). For a delisted symbol, endpoints without files are filled up to its delisting time (`deliveryDate`). Each zip is verified against its `.CHECKSUM` file, only rows on `PERIOD` boundaries are kept, and rows are upserted into the yearly files. It does not touch watermarks, and it prints the failed symbols at the end. The archive only provides open interest and the three long/short ratios, so other columns are null for these rows.
 
   It needs to reach Binance and can run for days. [`infra/backfill_ec2.tf`](infra/backfill_ec2.tf) creates an optional EC2 instance for it: set `backfill_instance = true` in `terraform.tfvars` (not with `-var`, or a later plain apply deletes it mid-run) and connect with Session Manager; remove the line and apply again to delete it.
-- **`scripts/migrate_partitions.py`** — one-off migration from the original single-file-per-symbol layout to the `year=` partitioned layout (writes to `binance-futures-v2/`). Kept for reference; not needed for a new deployment.
 
 ---
 
@@ -595,9 +592,7 @@ binance-futures-data-collector/
 │   ├── endpoints.py           # endpoint list + per-endpoint schemas (pure data)
 │   └── utils.py               # shared helpers: Binance session + fetch_symbols, period → ms, Parquet upsert to S3
 ├── scripts/
-│   ├── list_symbols.py          # writes infra/symbols.json from the symbol folders in S3
-│   ├── backfill_derivatives.py  # one-off: older derivatives history from data.binance.vision
-│   └── migrate_partitions.py    # one-off: migration to the year= layout
+│   └── backfill_derivatives.py  # one-off: older derivatives history from data.binance.vision
 ├── tests/                       # pytest, run from the repo root: dispatcher, collector handler, quality check, utils
 ├── binance_futures_dbt/
 │   ├── dbt_project.yml · profiles.yml · packages.yml
@@ -613,7 +608,6 @@ binance-futures-data-collector/
 │   ├── version.tf · providers.tf · variables.tf · data.tf
 │   ├── lambda.tf · iam.tf · events.tf · logs.tf · sns.tf · sqs.tf
 │   ├── athena.tf                # Glue database + 7 tables
-│   ├── symbols.json             # symbol list for Athena's partition projection
 │   ├── s3.tf                    # data bucket: versioning, public access block, lifecycle rule
 │   ├── backfill_ec2.tf          # optional EC2 instance for the derivatives backfill
 │   ├── dbt_iam.tf               # IAM user for running dbt locally
